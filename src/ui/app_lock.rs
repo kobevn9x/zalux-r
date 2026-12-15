@@ -1,10 +1,10 @@
-//! Màn khoá ứng dụng (App Lock) — PIN + xác thực hệ điều hành.
+//! Màn khoá ứng dụng (App Lock) — PIN 4/6/8 số + xác thực hệ điều hành.
 use super::{
     icons::{icon, IconKind},
     theme::{self, hexa, Palette},
 };
 use crate::app::{
-    app_lock::{self, IdleTimer, LockError, Mode, Outcome, MIN_PIN},
+    app_lock::{self, IdleTimer, LockError, Mode, Outcome},
     chat_actions, events, media_cache, spawn_bg, AppEvent, AppStore,
 };
 use crate::i18n::{t, Lang};
@@ -278,7 +278,10 @@ fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
             "backspace" => {
                 l.input.pop();
             }
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && l.input.len() < l.max_input() => {
+            k if k.len() == 1
+                && k.as_bytes()[0].is_ascii_digit()
+                && l.input.len() < app_lock::MAX_PIN =>
+            {
                 l.input.push_str(k)
             }
             _ => return,
@@ -323,8 +326,8 @@ pub fn render(
             t(lang, "Tạo mã PIN", "Create a PIN"),
             t(
                 lang,
-                "Chọn mã PIN gồm 4–12 chữ số để bảo vệ ứng dụng trên thiết bị này.",
-                "Choose a PIN of 4–12 digits to protect this app on this device.",
+                "Chọn mã PIN gồm 4, 6 hoặc 8 chữ số để bảo vệ ứng dụng trên thiết bị này.",
+                "Choose a 4, 6 or 8-digit PIN to protect this app on this device.",
             ),
         ),
         Mode::Confirm => (
@@ -527,18 +530,11 @@ pub fn render(
         );
 
     if is_pin_mode {
-        // Mỗi chữ số một chấm.
-        let mut dots_row = div()
-            .mt(px(10.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0));
-        for i in 0..l.dot_count() {
-            let filled = i < l.input.len();
-            let slot = div().size(px(18.0)).flex().items_center().justify_center();
-            if filled {
-                let dot = div()
+        // Khung 4 → 6 → 8 chấm theo số đã gõ; ô mới mở rộng từ 0, chấm pop, hàng rung khi sai.
+        let mut dots_row = div().mt(px(10.0)).h(px(22.0)).flex().items_center();
+        for i in 0..app_lock::pin_frame(l.input.len()) {
+            let inner: AnyElement = if i < l.input.len() {
+                div()
                     .rounded_full()
                     .bg(pal.accent)
                     .with_animation(
@@ -548,18 +544,35 @@ pub fn render(
                             let sz = 14.0 * (0.62 + 0.38 * d).clamp(0.5, 1.10);
                             el.size(px(sz)).opacity(d.clamp(0.0, 1.0))
                         },
-                    );
-                dots_row = dots_row.child(slot.child(dot));
+                    )
+                    .into_any_element()
             } else {
-                dots_row = dots_row.child(slot.child(
-                    div()
-                        .size(px(14.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(pal.border_strong)
-                        .bg(gpui::transparent_black()),
-                ));
-            }
+                div()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(gpui::transparent_black())
+                    .into_any_element()
+            };
+            // Ô rộng 32px = ô 22px + khoảng cách 10px của bản cũ.
+            let slot = div()
+                .w(px(32.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(inner);
+            dots_row = if i < app_lock::PIN_LENGTHS[0] {
+                dots_row.child(slot)
+            } else {
+                dots_row.child(slot.with_animation(
+                    ("al-slot", i),
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    |el, d| el.w(px(32.0 * d)).opacity(d),
+                ))
+            };
         }
         let dots_row: AnyElement = if l.error.is_some() {
             dots_row
@@ -639,8 +652,8 @@ pub fn render(
             let hint = match mode {
                 Mode::Create => t(
                     lang,
-                    "Nhập 4–12 chữ số tuỳ ý rồi bấm ✓ để tiếp tục.",
-                    "Enter 4–12 digits of your choice, then press ✓ to continue.",
+                    "Nhập 4, 6 hoặc 8 chữ số rồi bấm ✓.",
+                    "Enter 4, 6 or 8 digits, then press ✓.",
                 ),
                 Mode::Confirm => t(
                     lang,
@@ -705,7 +718,7 @@ pub fn render(
             pal,
             interactive,
         );
-        let can_submit = interactive && l.input.len() >= MIN_PIN;
+        let can_submit = interactive && app_lock::pin_complete(l.input.len());
         let confirm_key = pad_key(
             store,
             "enter",
