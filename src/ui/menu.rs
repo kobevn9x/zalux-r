@@ -15,6 +15,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, Hsla,
     MouseButton, SharedString, Window, div, px,
 };
+use gpui_component::tooltip::Tooltip;
 
 use crate::api;
 use crate::app::{
@@ -2974,6 +2975,7 @@ pub fn render_reaction_detail(
             .flex_col()
             .gap(px(4.0));
 
+        let my_uid = store.read(cx).my_uid.clone();
         for (pi, (p_uid, p_name, p_avatar, p_counts)) in filtered_people.iter().enumerate() {
             let mut icons_row = div().flex().items_center().gap(px(6.0));
             for (code, cnt) in p_counts {
@@ -2992,6 +2994,34 @@ pub fn render_reaction_detail(
                     );
                 }
                 icons_row = icons_row.child(pill);
+            }
+            if !my_uid.is_empty() && *p_uid == my_uid {
+                let st_rm = store.clone();
+                icons_row = icons_row.child(
+                    div()
+                        .id(SharedString::from(format!("rd-remove-mine-{pi}")))
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.10 }))
+                        .border_1()
+                        .border_color(hexa(0xf05d67, 0.28))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xf05d67, 0.24)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t(lang, "Gỡ cảm xúc của tôi", "Remove my reaction"))
+                                .build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            chat_actions::react_to(st_rm.clone(), idx, "", cx);
+                        })
+                        .child(icon(IconKind::Close, 12.0, pal.danger)),
+                );
             }
 
             let st_p = store.clone();
