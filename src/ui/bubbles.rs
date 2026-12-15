@@ -959,7 +959,9 @@ fn sender_avatar_for_msg(
     let mut name = msg.sender.trim().to_string();
     let mut avatar = String::new();
 
+    let mut global = "";
     if let Some(mm) = member_index.resolve(uid, &name) {
+        global = mm.global.as_str();
         if !mm.avatar.trim().is_empty() && !mm.avatar.ends_with("/default") {
             avatar = mm.avatar.trim().to_string();
         }
@@ -1006,6 +1008,10 @@ fn sender_avatar_for_msg(
                 }
             }
         }
+    }
+    // Alias thắng tên gốc (chỉ hiển thị).
+    if let Some(al) = store.alias_of(uid, global) {
+        name = al.to_string();
     }
     let ini = initials(&name);
     (avatar, name, ini)
@@ -2712,6 +2718,9 @@ fn render_tick(m: &api::Message, idx: usize, pal: Palette, lang: Lang) -> AnyEle
 fn resolve_quote_owner_name(s: &AppStore, raw_owner: &str, raw_owner_id: &str, lang: Lang) -> String {
     let owner = raw_owner.trim();
     let oid = raw_owner_id.trim();
+    if let Some(al) = s.alias_of(oid, "") {
+        return al.to_string();
+    }
     let needs_resolve =
         owner.is_empty() || (!oid.is_empty() && api::looks_unresolved_uid_name(owner, oid));
     if !needs_resolve {

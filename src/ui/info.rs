@@ -5401,10 +5401,19 @@ pub fn render_group_card(
             admin_ids: s.group_info.admin_ids.clone(),
             settings: s.group_info.settings.clone(),
             member_avatars: s.group_info.member_avatars.clone(),
-            members: if s.group_popup_members {
-                s.group_info.members.clone()
-            } else {
-                s.group_info.members.iter().take(5).cloned().collect()
+            members: {
+                let mut v: Vec<api::GroupMember> = if s.group_popup_members {
+                    s.group_info.members.clone()
+                } else {
+                    s.group_info.members.iter().take(5).cloned().collect()
+                };
+                // Bản sao chỉ để hiển thị.
+                for m in &mut v {
+                    if let Some(al) = s.alias_of(&m.uid, &m.global) {
+                        m.name = al.to_string();
+                    }
+                }
+                v
             },
         };
         let media = api::Media {

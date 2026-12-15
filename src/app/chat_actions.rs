@@ -804,6 +804,13 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
         return;
     }
     let res = spawn_bg(api::threads()).await;
+    if let Some(aliases) = spawn_bg(async { api::user_aliases() }).await.ok() {
+        store.update(cx, |s, cx| {
+            if s.logged_in && s.session_gen == sess_gen && s.set_user_aliases(aliases) {
+                cx.notify();
+            }
+        });
+    }
     match res {
         Ok(Ok(mut list)) => {
             let outcome = cx.update(|cx| {

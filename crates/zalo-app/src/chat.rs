@@ -3897,7 +3897,7 @@ impl AppCore {
         }
     }
 
-    pub(crate) fn cached_aliases_for_session(&self) -> std::collections::HashMap<String, String> {
+    pub fn cached_aliases_for_session(&self) -> std::collections::HashMap<String, String> {
         let key = self.alias_cache_key();
         Self::alias_cache_slot()
             .lock()

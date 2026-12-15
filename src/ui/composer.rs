@@ -603,6 +603,7 @@ fn compute_mention_candidates(
     draft: &str,
     is_group: bool,
     group_members: &[api::GroupMember],
+    aliases: &std::collections::HashMap<String, String>,
 ) -> Option<(usize, String, bool, Vec<api::GroupMember>)> {
     if !is_group {
         return None;
@@ -615,31 +616,36 @@ fn compute_mention_candidates(
         || "mọi người".contains(&ql)
         || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
 
+    // Khớp theo tên gốc hoặc alias; văn bản chèn luôn là tên gốc.
+    let alias_of = |m: &api::GroupMember| crate::app::store::alias_lookup(aliases, &m.uid, &m.global);
+    let matches = |s: &str| {
+        s.to_lowercase().contains(&ql) || (!q_ascii.is_empty() && fold_vi_ascii(s).contains(&q_ascii))
+    };
     let mut list: Vec<api::GroupMember> = group_members
         .iter()
         .filter(|m| !m.name.is_empty())
-        .filter(|m| {
-            ql.is_empty()
-                || m.name.to_lowercase().contains(&ql)
-                || (!q_ascii.is_empty() && fold_vi_ascii(&m.name).contains(&q_ascii))
-        })
+        .filter(|m| ql.is_empty() || matches(&m.name) || alias_of(m).is_some_and(matches))
         .cloned()
         .collect();
     // Ưu tiên tên bắt đầu bằng từ khoá lên đầu danh sách để bấm Tab/Enter chọn ngay kết quả sát nhất.
     if !ql.is_empty() {
-        list.sort_by_key(|m| {
-            let nl = m.name.to_lowercase();
-            let na = fold_vi_ascii(&m.name);
+        let rank = |s: &str| -> u8 {
+            let nl = s.to_lowercase();
+            let na = fold_vi_ascii(s);
             let starts = nl.starts_with(&ql) || (!q_ascii.is_empty() && na.starts_with(&q_ascii));
             let word_starts = nl.split_whitespace().any(|w| w.starts_with(&ql))
                 || (!q_ascii.is_empty() && na.split_whitespace().any(|w| w.starts_with(&q_ascii)));
             if starts {
-                0u8
+                0
             } else if word_starts {
-                1u8
+                1
             } else {
-                2u8
+                2
             }
+        };
+        list.sort_by_key(|m| {
+            let r = rank(&m.name);
+            alias_of(m).map_or(r, |a| r.min(rank(a)))
         });
     }
     list.truncate(7);
@@ -958,12 +964,13 @@ impl ComposerView {
         cx: &App,
     ) -> Option<(String, usize, String, bool, Vec<api::GroupMember>)> {
         let draft = self.draft_input.read(cx).value().to_string();
-        let (is_group, members) = {
+        let (is_group, members, aliases) = {
             let s = self.store.read(cx);
             let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
-            (grp, s.group_info.members.clone())
+            (grp, s.group_info.members.clone(), s.user_aliases.clone())
         };
-        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members)?;
+        let (at, q, include_all, list) =
+            compute_mention_candidates(&draft, is_group, &members, &aliases)?;
         if self.mention_dismissed_at == Some(at) {
             return None;
         }
@@ -1741,6 +1748,12 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
+            // Alias chỉ cho nhãn; `next_draft` giữ tên gốc.
+            let label = self
+                .store
+                .read(cx)
+                .alias_of(&m.uid, &m.global)
+                .map_or_else(|| m.name.clone(), str::to_string);
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
@@ -1772,7 +1785,7 @@ impl ComposerView {
                 .child(render_avatar(
                     &self.store,
                     &m.avatar,
-                    &m.name,
+                    &label,
                     24.0,
                     false,
                     pal,
@@ -1786,7 +1799,7 @@ impl ComposerView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)
                         .truncate()
-                        .child(m.name.clone()),
+                        .child(label.clone()),
                 );
 
             if m.admin {
@@ -2769,7 +2782,9 @@ impl Render for ComposerView {
         }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members);
+        let mention_aliases = self.store.read(cx).user_aliases.clone();
+        let mention_ctx =
+            compute_mention_candidates(&draft, is_group, &group_members, &mention_aliases);
         if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
             if self.mention_last_query != query_key {

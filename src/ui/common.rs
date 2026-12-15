@@ -519,6 +519,18 @@ pub fn resolve_person_identity(
         take_name(&mut name, &store.me.name);
         take_av(&mut avatar, &store.me.avatar);
     }
+    // Alias thắng mọi nguồn tên gốc.
+    let alias = store.alias_of(key, "").or_else(|| {
+        store
+            .group_info
+            .members
+            .iter()
+            .find(|m| m.uid == key || m.global == key)
+            .and_then(|m| store.alias_of(&m.uid, &m.global))
+    });
+    if let Some(al) = alias {
+        take_name(&mut name, al);
+    }
     // Ưu tiên tên gợi nhớ (alias) đã hợp nhất trên `store.threads` / `store.friends`
     // trước các nguồn tên gốc (`extra`, `cached_user_mini`, `group_info.members`).
     if name.is_empty() || avatar.is_empty() {
