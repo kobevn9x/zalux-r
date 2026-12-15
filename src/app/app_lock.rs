@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use zalo_app::vault;
 
 pub const INTERVALS: [u8; 4] = [1, 5, 15, 30];
-pub const DIGITS: usize = 6;
+pub const MIN_PIN: usize = 4;
+pub const MAX_PIN: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleTimer {
@@ -35,6 +36,9 @@ impl Default for IdleTimer {
 struct Config {
     salt: String,
     hash: String,
+    // None = tệp cũ chưa lưu độ dài.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digits: Option<usize>,
     #[serde(flatten)]
     timer: IdleTimer,
 }
@@ -46,7 +50,7 @@ impl Config {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(()),
         };
-        let cfg: Self = serde_json::from_slice(&data).map_err(|_| ())?;
+        let mut cfg: Self = serde_json::from_slice(&data).map_err(|_| ())?;
         let hash = cfg.hash.strip_prefix("argon2id$").ok_or(())?;
         if !INTERVALS.contains(&cfg.timer.minutes)
             || cfg.salt.len() != 32
@@ -59,6 +63,8 @@ impl Config {
         {
             return Err(());
         }
+        // Độ dài ngoài khoảng: coi như chưa biết.
+        cfg.digits = cfg.digits.filter(|n| (MIN_PIN..=MAX_PIN).contains(n));
         Ok(Some(cfg))
     }
 
@@ -70,6 +76,7 @@ impl Config {
         let cfg = Self {
             salt,
             hash,
+            digits: Some(pin.len()),
             timer: IdleTimer::default(),
         };
         cfg.save(path)?;
@@ -107,7 +114,7 @@ pub fn save_timer(timer: IdleTimer) -> Result<(), ()> {
 }
 
 fn valid_pin(pin: &str) -> bool {
-    pin.len() == DIGITS && pin.bytes().all(|b| b.is_ascii_digit())
+    (MIN_PIN..=MAX_PIN).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +167,8 @@ pub struct AppLock {
     pub timer: IdleTimer,
     pub enabled: bool,
     pub busy: bool,
+    /// Độ dài PIN đã lưu, nếu biết.
+    pub pin_len: Option<usize>,
     pub input: String,
     first: String,
     pub error: Option<LockError>,
@@ -177,6 +186,7 @@ impl Default for AppLock {
             timer: IdleTimer::default(),
             enabled: false,
             busy: false,
+            pin_len: None,
             input: String::new(),
             first: String::new(),
             error: None,
@@ -273,6 +283,23 @@ impl AppLock {
         true
     }
 
+    /// Số chữ số tối đa được nhập.
+    pub fn max_input(&self) -> usize {
+        match self.mode {
+            Mode::Unlock | Mode::Disable => self.pin_len.unwrap_or(MAX_PIN),
+            _ => MAX_PIN,
+        }
+    }
+
+    /// Số chấm vẽ trên màn nhập.
+    pub fn dot_count(&self) -> usize {
+        match self.mode {
+            Mode::Unlock | Mode::Disable => self.pin_len.unwrap_or(MIN_PIN).max(self.input.len()),
+            Mode::Confirm => self.first.len().max(self.input.len()),
+            _ => self.input.len(),
+        }
+    }
+
     pub fn begin(&mut self) -> Option<(Mode, String)> {
         if self.busy
             || self.cooling_down()
@@ -280,7 +307,7 @@ impl AppLock {
         {
             return None;
         }
-        if !matches!(self.mode, Mode::Loading | Mode::Unavailable) && self.input.len() != DIGITS {
+        if !matches!(self.mode, Mode::Loading | Mode::Unavailable) && !valid_pin(&self.input) {
             return None;
         }
         let input = std::mem::take(&mut self.input);
@@ -293,6 +320,9 @@ impl AppLock {
             self.enter(Mode::Create);
             self.error = Some(LockError::Mismatch);
             return None;
+        }
+        if self.mode == Mode::Confirm {
+            self.pin_len = Some(input.len());
         }
         self.busy = true;
         self.closed = false;
@@ -307,6 +337,9 @@ impl AppLock {
             }
             Outcome::Ready(timer) => {
                 self.enabled = timer.is_some();
+                if timer.is_none() {
+                    self.pin_len = None;
+                }
                 self.timer = timer.unwrap_or_default();
                 self.failures = 0;
                 self.retry_at = None;
@@ -316,9 +349,10 @@ impl AppLock {
                     Mode::Ready
                 });
             }
-            Outcome::Locked(timer) => {
+            Outcome::Locked(timer, len) => {
                 self.enabled = true;
                 self.timer = timer;
+                self.pin_len = len;
                 self.enter(Mode::Unlock);
             }
             Outcome::NativeFailed => self.error = Some(LockError::Native),
@@ -348,7 +382,7 @@ impl AppLock {
 
 pub enum Outcome {
     Ready(Option<IdleTimer>),
-    Locked(IdleTimer),
+    Locked(IdleTimer, Option<usize>),
     Invalid,
     NativeFailed,
     StorageError,
@@ -369,7 +403,7 @@ fn perform(path: &Path, mode: Mode, pin: &str) -> Result<Outcome, ()> {
     let saved = Config::load(path)?;
     if matches!(mode, Mode::Loading | Mode::Unavailable) {
         return Ok(match saved {
-            Some(cfg) => Outcome::Locked(cfg.timer),
+            Some(cfg) => Outcome::Locked(cfg.timer, cfg.digits),
             None => Outcome::Ready(None),
         });
     }
@@ -409,33 +443,34 @@ mod tests {
             Ok(Outcome::Ready(None))
         ));
         assert!(matches!(
-            perform(&path, Mode::Confirm, "012345"),
+            perform(&path, Mode::Confirm, "0123"),
             Ok(Outcome::Ready(Some(timer))) if timer == IdleTimer::default()
         ));
         let data = fs::read_to_string(&path).unwrap();
         let json: serde_json::Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 4);
+        assert_eq!(json.as_object().unwrap().len(), 5);
+        assert_eq!(json["digits"], 4);
         assert_eq!(json["auto_lock"], false);
         assert_eq!(json["minutes"], 30);
         assert!(json["hash"].as_str().unwrap().starts_with("argon2id$"));
         assert!(matches!(
             perform(&path, Mode::Loading, ""),
-            Ok(Outcome::Locked(timer)) if timer == IdleTimer::default()
+            Ok(Outcome::Locked(timer, Some(4))) if timer == IdleTimer::default()
         ));
-        assert!(perform(&path, Mode::Confirm, "123456").is_err());
+        assert!(perform(&path, Mode::Confirm, "1234").is_err());
         for mode in [Mode::Disable, Mode::Unlock] {
             assert!(matches!(
-                perform(&path, mode, "654321"),
+                perform(&path, mode, "6543"),
                 Ok(Outcome::Invalid)
             ));
             assert_eq!(fs::read_to_string(&path).unwrap(), data);
         }
         assert!(matches!(
-            perform(&path, Mode::Unlock, "012345"),
+            perform(&path, Mode::Unlock, "0123"),
             Ok(Outcome::Ready(Some(timer))) if timer == IdleTimer::default()
         ));
         assert!(matches!(
-            perform(&path, Mode::Disable, "012345"),
+            perform(&path, Mode::Disable, "0123"),
             Ok(Outcome::Ready(None))
         ));
         assert!(!path.exists());
@@ -445,17 +480,20 @@ mod tests {
     #[test]
     fn timer_changes_preserve_pin_and_legacy_intervals() {
         let path = test_path();
-        let cfg = Config::create(&path, "012345").unwrap();
+        let cfg = Config::create(&path, "0123").unwrap();
         let mut legacy = serde_json::to_value(&cfg).unwrap();
         legacy.as_object_mut().unwrap().remove("auto_lock");
         legacy["minutes"] = 5.into();
         fs::write(&path, legacy.to_string()).unwrap();
         assert!(matches!(
             perform(&path, Mode::Loading, ""),
-            Ok(Outcome::Locked(IdleTimer {
-                enabled: true,
-                minutes: 5
-            }))
+            Ok(Outcome::Locked(
+                IdleTimer {
+                    enabled: true,
+                    minutes: 5
+                },
+                Some(4)
+            ))
         ));
         for minutes in INTERVALS {
             for enabled in [true, false] {
@@ -478,7 +516,7 @@ mod tests {
         .is_err());
         assert_eq!(fs::read(&path).unwrap(), data);
         assert!(matches!(
-            perform(&path, Mode::Unlock, "012345"),
+            perform(&path, Mode::Unlock, "0123"),
             Ok(Outcome::Ready(Some(_)))
         ));
         fs::remove_file(&path).unwrap();
@@ -538,11 +576,11 @@ mod tests {
     #[test]
     fn reject_broken_storage_and_invalid_setup() {
         let path = test_path();
-        for bad in ["", "12345", "12345a", " 12345", "1234567"] {
+        for bad in ["", "123", "123a", " 123", "1234567890123"] {
             assert!(perform(&path, Mode::Confirm, bad).is_err());
         }
         assert!(Config::update_timer(&path, IdleTimer::default()).is_err());
-        assert!(perform(&path, Mode::Unlock, "987654").is_err());
+        assert!(perform(&path, Mode::Unlock, "9876").is_err());
         fs::create_dir_all(&path).unwrap();
         assert!(Config::load(&path).is_err());
         fs::remove_dir(&path).unwrap();
@@ -555,12 +593,37 @@ mod tests {
     }
 
     #[test]
+    fn pin_length_is_user_chosen_within_bounds() {
+        for ok in ["1234", "246810", "123456789012"] {
+            assert!(valid_pin(ok));
+        }
+        for bad in ["", "123", "12a456", "1234567890123"] {
+            assert!(!valid_pin(bad));
+        }
+        let path = test_path();
+        assert!(matches!(
+            perform(&path, Mode::Confirm, "246810"),
+            Ok(Outcome::Ready(Some(_)))
+        ));
+        assert!(matches!(
+            perform(&path, Mode::Unlock, "246810"),
+            Ok(Outcome::Ready(Some(_)))
+        ));
+        assert!(matches!(
+            perform(&path, Mode::Unlock, "2468"),
+            Ok(Outcome::Invalid)
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn locked_until_read_and_verified_and_close_overrides_late_unlock() {
         let mut lock = AppLock::default();
         assert!(lock.locked() && lock.boot_pending);
         lock.finish(Outcome::StorageError);
         assert!(lock.locked());
-        lock.finish(Outcome::Locked(IdleTimer::default()));
+        lock.finish(Outcome::Locked(IdleTimer::default(), None));
         lock.finish(Outcome::StorageError);
         lock.finish(Outcome::Ready(None));
         assert!(lock.locked());
@@ -581,18 +644,18 @@ mod tests {
         lock.enter(Mode::Create);
         lock.input = "123".into();
         assert!(lock.begin().is_none() && lock.mode == Mode::Create);
-        lock.input = "123456".into();
+        lock.input = "1234".into();
         assert!(lock.begin().is_none() && lock.mode == Mode::Confirm);
-        lock.input = "999999".into();
+        lock.input = "9999".into();
         assert!(lock.begin().is_none() && lock.mode == Mode::Create);
         assert!(
             lock.error == Some(LockError::Mismatch)
                 && lock.first.is_empty()
                 && lock.input.is_empty()
         );
-        lock.input = "123456".into();
+        lock.input = "1234".into();
         assert!(lock.begin().is_none());
-        lock.input = "123456".into();
+        lock.input = "1234".into();
         assert!(matches!(lock.begin(), Some((Mode::Confirm, _))));
         assert!(lock.busy && lock.first.is_empty() && lock.input.is_empty());
         assert!(lock.begin().is_none());
@@ -601,9 +664,9 @@ mod tests {
     #[test]
     fn logout_confirmation_cannot_unlock_or_remove_pin_before_session() {
         let mut lock = AppLock::default();
-        lock.finish(Outcome::Locked(IdleTimer::default()));
+        lock.finish(Outcome::Locked(IdleTimer::default(), None));
         lock.enter(Mode::ConfirmLogout);
-        lock.input = "012345".into();
+        lock.input = "0123".into();
         assert!(lock.locked() && lock.begin().is_none());
         let path = test_path();
         let dir = path.parent().unwrap();
@@ -626,12 +689,12 @@ mod tests {
             enabled: true,
             minutes: 5,
         };
-        lock.finish(Outcome::Locked(timer));
+        lock.finish(Outcome::Locked(timer, None));
         assert!(lock.begin_native());
         assert!(!lock.begin_native());
         lock.finish(Outcome::NativeFailed);
         assert!(lock.locked() && !lock.busy && lock.enabled);
-        lock.input = "012345".into();
+        lock.input = "0123".into();
         assert!(matches!(lock.begin(), Some((Mode::Unlock, _))));
         lock.finish(Outcome::Invalid);
         assert!(lock.begin_native());
@@ -643,6 +706,39 @@ mod tests {
         assert!(!lock.locked() && lock.enabled);
         assert_eq!(lock.timer, timer);
         assert!(!lock.begin_native());
+    }
+
+    #[test]
+    fn file_without_length_unlocks_with_any_pin_length() {
+        // Tệp cũ không có `digits` vẫn mở được PIN dài.
+        let path = test_path();
+        let cfg = Config::create(&path, "1234567890").unwrap();
+        assert_eq!(cfg.digits, Some(10));
+        let mut old = serde_json::to_value(&cfg).unwrap();
+        old.as_object_mut().unwrap().remove("digits");
+        fs::write(&path, old.to_string()).unwrap();
+        assert!(matches!(
+            perform(&path, Mode::Loading, ""),
+            Ok(Outcome::Locked(_, None))
+        ));
+        let mut lock = AppLock::default();
+        lock.finish(Outcome::Locked(IdleTimer::default(), None));
+        assert_eq!(lock.max_input(), MAX_PIN);
+        assert!(matches!(
+            perform(&path, Mode::Unlock, "1234567890"),
+            Ok(Outcome::Ready(Some(_)))
+        ));
+        lock.finish(Outcome::Locked(IdleTimer::default(), Some(10)));
+        assert_eq!((lock.max_input(), lock.dot_count()), (10, 10));
+        let mut bad = serde_json::to_value(&cfg).unwrap();
+        bad["digits"] = 99.into();
+        fs::write(&path, bad.to_string()).unwrap();
+        assert!(matches!(
+            perform(&path, Mode::Loading, ""),
+            Ok(Outcome::Locked(_, None))
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -674,7 +770,7 @@ mod tests {
             lock.finish(Outcome::Invalid);
         }
         assert!(lock.cooling_down());
-        lock.input = "123456".into();
+        lock.input = "1234".into();
         assert!(lock.begin().is_none());
         lock.enter(Mode::Unlock);
         assert!(lock.cooling_down());

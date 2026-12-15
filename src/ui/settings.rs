@@ -3461,14 +3461,14 @@ impl SettingsModalView {
             let desc = if enabled {
                 t(
                     lang,
-                    "Ứng dụng khoá bằng mã PIN 6 số khi mở lại hoặc sau thời gian nhàn rỗi.",
-                    "Locks with a 6-digit PIN on reopen or after inactivity.",
+                    "Ứng dụng khoá bằng mã PIN khi mở lại hoặc sau thời gian nhàn rỗi.",
+                    "Locks with a PIN on reopen or after inactivity.",
                 )
             } else {
                 t(
                     lang,
-                    "Bảo vệ Zalux bằng mã PIN 6 số, lưu cục bộ trên thiết bị này.",
-                    "Protect Zalux with a 6-digit PIN stored locally on this device.",
+                    "Bảo vệ Zalux bằng mã PIN, lưu cục bộ trên thiết bị này.",
+                    "Protect Zalux with a PIN stored locally on this device.",
                 )
             };
             let icon_badge = |kind: IconKind, size: f32| {
@@ -3680,8 +3680,8 @@ impl SettingsModalView {
             } else {
                 t(
                     lang,
-                    "Nhấn Ctrl+L để tạo PIN 6 số nhanh",
-                    "Press Ctrl+L to set up a 6-digit PIN quickly",
+                    "Nhấn Ctrl+L để tạo PIN nhanh",
+                    "Press Ctrl+L to set up a PIN quickly",
                 )
             };
             card = card.child(

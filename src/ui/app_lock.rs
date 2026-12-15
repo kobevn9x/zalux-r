@@ -1,10 +1,10 @@
-//! Màn khoá ứng dụng (App Lock) — PIN 6 số + xác thực hệ điều hành.
+//! Màn khoá ứng dụng (App Lock) — PIN + xác thực hệ điều hành.
 use super::{
     icons::{icon, IconKind},
     theme::{self, hexa, Palette},
 };
 use crate::app::{
-    app_lock::{self, IdleTimer, LockError, Mode, Outcome, DIGITS},
+    app_lock::{self, IdleTimer, LockError, Mode, Outcome, MIN_PIN},
     chat_actions, events, media_cache, spawn_bg, AppEvent, AppStore,
 };
 use crate::i18n::{t, Lang};
@@ -278,7 +278,7 @@ fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
             "backspace" => {
                 l.input.pop();
             }
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && l.input.len() < DIGITS => {
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && l.input.len() < l.max_input() => {
                 l.input.push_str(k)
             }
             _ => return,
@@ -323,8 +323,8 @@ pub fn render(
             t(lang, "Tạo mã PIN", "Create a PIN"),
             t(
                 lang,
-                "Chọn mã PIN gồm 6 chữ số để bảo vệ ứng dụng trên thiết bị này.",
-                "Choose a 6-digit PIN to protect this app on this device.",
+                "Chọn mã PIN gồm 4–12 chữ số để bảo vệ ứng dụng trên thiết bị này.",
+                "Choose a PIN of 4–12 digits to protect this app on this device.",
             ),
         ),
         Mode::Confirm => (
@@ -375,8 +375,8 @@ pub fn render(
             t(lang, "Zalux đã khoá", "Zalux is locked"),
             t(
                 lang,
-                "Nhập mã PIN 6 chữ số để tiếp tục sử dụng.",
-                "Enter your 6-digit PIN to continue.",
+                "Nhập mã PIN để tiếp tục sử dụng.",
+                "Enter your PIN to continue.",
             ),
         ),
     };
@@ -527,16 +527,16 @@ pub fn render(
         );
 
     if is_pin_mode {
-        // 6 chấm PIN: chấm đã nhập phóng nhẹ kiểu pop, hàng chấm rung khi sai.
+        // Mỗi chữ số một chấm.
         let mut dots_row = div()
             .mt(px(10.0))
             .h(px(22.0))
             .flex()
             .items_center()
-            .gap(px(10.0));
-        for i in 0..DIGITS {
+            .gap(px(6.0));
+        for i in 0..l.dot_count() {
             let filled = i < l.input.len();
-            let slot = div().size(px(22.0)).flex().items_center().justify_center();
+            let slot = div().size(px(18.0)).flex().items_center().justify_center();
             if filled {
                 let dot = div()
                     .rounded_full()
@@ -637,15 +637,20 @@ pub fn render(
                 .into_any_element()
         } else {
             let hint = match mode {
-                Mode::Create | Mode::Confirm => t(
+                Mode::Create => t(
                     lang,
-                    "Mã PIN gồm đúng 6 chữ số.",
-                    "Your PIN has exactly 6 digits.",
+                    "Nhập 4–12 chữ số tuỳ ý rồi bấm ✓ để tiếp tục.",
+                    "Enter 4–12 digits of your choice, then press ✓ to continue.",
+                ),
+                Mode::Confirm => t(
+                    lang,
+                    "Nhập lại đúng mã PIN rồi bấm ✓.",
+                    "Re-enter the same PIN, then press ✓.",
                 ),
                 _ => t(
                     lang,
-                    "Nhập đủ 6 chữ số để tiếp tục.",
-                    "Enter all 6 digits to continue.",
+                    "Nhập PIN rồi bấm ✓ để tiếp tục.",
+                    "Enter your PIN, then press ✓ to continue.",
                 ),
             };
             div()
@@ -700,7 +705,7 @@ pub fn render(
             pal,
             interactive,
         );
-        let can_submit = interactive && l.input.len() == DIGITS;
+        let can_submit = interactive && l.input.len() >= MIN_PIN;
         let confirm_key = pad_key(
             store,
             "enter",
