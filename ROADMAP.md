@@ -96,8 +96,20 @@ Trước khi mở rộng các mảng tính năng mới, Zalux chuẩn hoá hai n
 
 ---
 
+### 7. Sao lưu mã hoá chọn lọc & Đồng bộ Cloud bên thứ 3 (Zero-Knowledge)
+- **Liên quan:** [#53](https://github.com/todo-laterx/zalux-r/issues/53), [#117](https://github.com/todo-laterx/zalux-r/issues/117)
+- **Mục tiêu:** Chuyển toàn bộ lịch sử tin nhắn, ghi chú và tệp quan trọng sang máy khác hoặc đồng bộ giữa nhiều máy mà vẫn giữ trọn nguyên tắc **local-first / zero-knowledge** (Zalux không vận hành server lưu dữ liệu người dùng; kể cả bên thứ 3 cung cấp cloud cũng không đọc được nội dung).
+- **Cơ chế mã hoá 2 lớp khi khôi phục trên máy mới (Đúng tài khoản + Đúng khoá khôi phục):**
+  - Gói sao lưu được mã hoá streaming (**AES-256-GCM / XChaCha20-Poly1305**) bằng khoá dẫn xuất qua **Argon2id** từ **Mật khẩu sao lưu / Recovery Key** của người dùng, đồng thời gắn **`owner_uid` làm AAD (Authenticated Associated Data)** — tuyệt đối không dẫn xuất khoá chỉ từ `uid`, và **không bao giờ** sao lưu `session.json`, cookie hay mã khoá App Lock.
+  - Khi khôi phục ở máy mới: người dùng đăng nhập QR vào **đúng tài khoản Zalo** trước → Zalux đối chiếu `owner_uid` khớp tuyệt đối (khác tài khoản sẽ từ chối ngay) → nhập Mật khẩu sao lưu / Recovery Key để giải mã nền trên Tokio, **hợp nhất thông minh (merge chống trùng `msg_id`)** không làm mất tin vừa phát sinh trên máy mới, rồi **tái mã hoá lại bằng OS Keyring riêng của máy mới**.
+- **Lộ trình 2 giai đoạn:**
+  1. **Giai đoạn 1 — Xuất/Nhập tệp sao lưu mã hoá chọn lọc (`.zalux-backup`):** Chụp nóng cơ sở dữ liệu nhất quán (`SQLite Online Backup` / `VACUUM INTO`); cho phép chọn lọc sao lưu chỉ tin nhắn + ghi chú/CRM hoặc kèm ảnh / video / tài liệu (lọc theo loại tệp hoặc loại trừ nhóm không cần thiết). Người dùng có thể trỏ thư mục đích vào Google Drive Desktop / OneDrive / iCloud / Syncthing để đồng bộ tức thì.
+  2. **Giai đoạn 2 — Đồng bộ Cloud bên thứ 3 tích hợp (Incremental Sync):** Đồng bộ tăng dần theo phần thay đổi (*encrypted delta / chunked blobs*, không tải lại cả cơ sở dữ liệu) lên kho lưu trữ do chính người dùng sở hữu: **S3-compatible (Cloudflare R2, Backblaze B2, MinIO)**, **WebDAV (Nextcloud)**, **Google Drive (`appDataFolder`)** hoặc **OneDrive**.
+
+---
+
 ## Hạng mục ổn định nền tảng song hành
 
 - Ổn định chất lượng cuộc gọi thoại/video đa nền tảng ([#109](https://github.com/todo-laterx/zalux-r/issues/109)).
 - Hoàn thiện trải nghiệm macOS (thông báo [#99](https://github.com/todo-laterx/zalux-r/issues/99), auto-update giữ 1 icon Dock [#78](https://github.com/todo-laterx/zalux-r/issues/78)) và Windows.
-- Tăng cường bảo mật tại chỗ (sinh VietQR cục bộ bằng Rust, kiểm soát tải bản đồ ngoài, cơ chế sao lưu có chọn lọc theo nhu cầu [#53](https://github.com/todo-laterx/zalux-r/issues/53), [#117](https://github.com/todo-laterx/zalux-r/issues/117)).
+- Tăng cường bảo mật tại chỗ (sinh VietQR cục bộ bằng Rust, kiểm soát tải bản đồ ngoài).
