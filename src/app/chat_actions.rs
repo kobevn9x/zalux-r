@@ -600,6 +600,24 @@ fn ensure_direct_thread_placeholder(
     });
 }
 
+/// Fresh lastOnline/WS cache wins; uids about to be refetched keep the shown status so it never blinks empty.
+fn merge_presence(
+    list: &mut [api::Thread],
+    prev_by_id: &HashMap<String, api::Thread>,
+    refetch: &[String],
+    cached: impl Fn(&str) -> Option<Option<String>>,
+) {
+    for t in list.iter_mut().filter(|t| !t.group && !t.oa && !t.cloud) {
+        if let Some(fresh) = cached(&t.id) {
+            t.presence = fresh.unwrap_or_default();
+        } else if refetch.contains(&t.id) {
+            if let Some(prev) = prev_by_id.get(&t.id).filter(|p| !p.presence.is_empty()) {
+                t.presence = prev.presence.clone();
+            }
+        }
+    }
+}
+
 /// Đối chiếu hội thoại đang mở (`active`) sau khi `api::threads()` trả danh sách mới.
 /// Trả về `true` nếu cần xoá `s.active` (chỉ khi một nhóm thật đã biến mất khỏi danh sách).
 /// Hội thoại 1-1 mới mở (vd nhắn tin cho người lạ từ nhóm) chưa có trên server được giữ nguyên
@@ -963,6 +981,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         break;
                     }
                 }
+                merge_presence(&mut list, &prev_by_id, &presence_uids, api::cached_friend_presence);
                 let labels = api::cached_labels().labels;
                 store.update(cx, |s, cx| {
                     let changed = s.threads != list
@@ -7906,6 +7925,36 @@ mod pending_text_tests {
         assert_eq!(retry, original);
         assert!(failed.pending && !failed.failed);
         assert!(begin_retry(&mut failed, "g1", 7).is_none());
+    }
+
+    #[test]
+    fn list_refresh_keeps_presence_until_refetch() {
+        let th = |id: &str, presence: &str, group: bool| api::Thread {
+            id: id.into(),
+            presence: presence.into(),
+            group,
+            ..Default::default()
+        };
+        let prev: HashMap<String, api::Thread> = [
+            th("a", "online", false),
+            th("b", "online", false),
+            th("c", "Truy cập 5 phút trước", false),
+            th("g", "x", true),
+        ]
+        .into_iter()
+        .map(|t| (t.id.clone(), t))
+        .collect();
+        let mut list = vec![
+            th("a", "", false),
+            th("b", "", false),
+            th("c", "Truy cập 3 giờ trước", false),
+            th("g", "", true),
+        ];
+        merge_presence(&mut list, &prev, &["a".into(), "c".into()], |id| {
+            (id == "c").then(|| Some("online".to_string()))
+        });
+        let got: Vec<&str> = list.iter().map(|t| t.presence.as_str()).collect();
+        assert_eq!(got, ["online", "", "online", ""]);
     }
 }
 
