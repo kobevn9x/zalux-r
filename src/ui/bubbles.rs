@@ -7178,6 +7178,37 @@ fn estimate_plain_line_px(line: &str, font_px: f32, max_inner_w: f32) -> f32 {
     (units * font_px + 20.0).clamp(44.0, cap)
 }
 
+thread_local! {
+    /// (char, family, bold, size) -> shaped width; bounded by distinct chars.
+    static CHAR_W: std::cell::RefCell<std::collections::HashMap<(char, &'static str, bool, u32), f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Real text width so `TextView::html` (which stretches to `w_full`) hugs its content.
+/// `bold` measures `@mention` lines with the bold face so they are never under-sized.
+/// Sums per-char widths (ignores kerning), capped at `max_inner_w`.
+fn measure_plain_line_px(line: &str, font_px: f32, max_inner_w: f32, bold: bool, cx: &App) -> f32 {
+    let family = crate::ui::theme::current_ui_font_family();
+    let ts = cx.text_system();
+    let mut font = gpui::font(family);
+    if bold {
+        font = font.bold();
+    }
+    let font_id = ts.resolve_font(&font);
+    let size = px(font_px);
+    let w: f32 = CHAR_W.with(|m| {
+        let mut m = m.borrow_mut();
+        line.chars()
+            .map(|ch| {
+                *m.entry((ch, family, bold, font_px.to_bits()))
+                    .or_insert_with(|| ts.layout_width(font_id, size, ch).into())
+            })
+            .sum()
+    });
+    // +2px: subpixel rounding margin so the last word never wraps.
+    (w + 2.0).clamp(44.0, max_inner_w.clamp(120.0, 514.0))
+}
+
 /// Ước lượng độ rộng sát chữ cho từng inline run (không cộng đệm +20px hay ép sàn 44px
 /// như cả dòng đầy đủ, tránh tạo khoảng trống thừa giữa các đoạn khác màu trên cùng một dòng).
 fn estimate_inline_run_px(text: &str, font_px: f32, max_w: f32) -> f32 {
@@ -7194,9 +7225,10 @@ fn render_selectable_plain_line(
     max_inner_w: f32,
     line_h: gpui::Pixels,
     color: Hsla,
+    cx: &App,
 ) -> AnyElement {
     let escaped = escape_html_plain(line);
-    let fit_w = estimate_plain_line_px(line, font_px, max_inner_w);
+    let fit_w = measure_plain_line_px(line, font_px, max_inner_w, false, cx);
     div()
         .w(px(fit_w))
         .max_w_full()
@@ -7372,7 +7404,7 @@ fn render_bubble_rich_text(
         if !has_emoji && !has_url {
             let line_id = ElementId::Name(SharedString::from(format!("bub-sel-{seed:x}-{line_idx}")));
             col = col.child(render_selectable_plain_line(
-                line_id, line, font_px, max_inner_w, line_h, color,
+                line_id, line, font_px, max_inner_w, line_h, color, cx,
             ));
             continue;
         }
@@ -7483,7 +7515,7 @@ fn render_mention_rich_text(
         let (html, mention_targets) = build_mention_rich_html(&segs, member_index);
         let fit_w = text
             .split('\n')
-            .map(|line| estimate_plain_line_px(line, font_px, max_inner_w))
+            .map(|line| measure_plain_line_px(line, font_px, max_inner_w, true, cx))
             .fold(44.0f32, f32::max);
         let st_click = store.clone();
         let tv_id = ElementId::Name(SharedString::from(format!("mtn-tv-{msg_idx}-{seed:x}")));
@@ -7569,7 +7601,7 @@ fn render_mention_rich_text(
                                 "mtn-sel-{seed:x}-{si}-{pi}"
                             )));
                             col = col.child(render_selectable_plain_line(
-                                lid, piece, font_px, max_inner_w, line_h, color,
+                                lid, piece, font_px, max_inner_w, line_h, color, cx,
                             ));
                             cur_has_content = false;
                             prev_line_emitted = true;
