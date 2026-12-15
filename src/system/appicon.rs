@@ -196,6 +196,8 @@ mod tests {
         d
     }
 
+    // Logic XDG chỉ dùng trên Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn data_dir_respects_xdg_and_home() {
         // XDG absolute thắng.

@@ -73,8 +73,7 @@ pub struct LinkItem {
 
 /// Dòng phụ dưới tên: presence 1-1 → "N thành viên" nhóm → nhãn OA → ID.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn identity_sub(t: &api::Thread, group_total: i64) -> String {
-    let lang = crate::i18n::current();
+pub fn identity_sub(t: &api::Thread, group_total: i64, lang: crate::i18n::Lang) -> String {
     match ProfileKind::of_thread(t) {
         ProfileKind::Oa => crate::i18n::t(lang, "Tài khoản Zalo OA", "Zalo Official Account").to_string(),
         ProfileKind::Group => {
@@ -336,13 +335,13 @@ pub fn media_grid(media: &api::Media, cap: usize) -> Vec<api::MediaPhoto> {
 
 /// Dòng phụ của card người: chính mình → "Đây là bạn", admin → "Quản trị nhóm", còn lại → Thành viên.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn person_sub(uid: &str, admin: bool, me_uid: &str) -> String {
+pub fn person_sub(uid: &str, admin: bool, me_uid: &str, lang: crate::i18n::Lang) -> String {
     if !me_uid.is_empty() && uid == me_uid {
-        crate::i18n::tr("Đây là bạn", "This is you").to_string()
+        crate::i18n::t(lang, "Đây là bạn", "This is you").to_string()
     } else if admin {
-        crate::i18n::tr("Quản trị nhóm", "Group admin").to_string()
+        crate::i18n::t(lang, "Quản trị nhóm", "Group admin").to_string()
     } else {
-        crate::i18n::tr("Thành viên", "Member").to_string()
+        crate::i18n::t(lang, "Thành viên", "Member").to_string()
     }
 }
 
@@ -1121,23 +1120,18 @@ mod tests {
 
     #[test]
     fn identity_sub_theo_loai_thread() {
-        assert_eq!(
-            identity_sub(&thread(false, false, "1", "999"), 0),
-            "Đang hoạt động"
-        );
-        assert_eq!(
-            identity_sub(&thread(false, false, "", "999"), 0),
-            "Tài khoản Zalo"
-        );
-        assert_eq!(
-            identity_sub(&thread(true, false, "", "g1"), 5),
-            "5 thành viên"
-        );
-        assert_eq!(identity_sub(&thread(true, false, "", "g1"), 0), "Nhóm");
-        assert_eq!(
-            identity_sub(&thread(false, true, "1", "oa"), 0),
-            "Tài khoản Zalo OA"
-        );
+        use crate::i18n::Lang::{En, Vi};
+        let cases: [(api::Thread, i64, &str, &str); 5] = [
+            (thread(false, false, "1", "999"), 0, "Đang hoạt động", "Online"),
+            (thread(false, false, "", "999"), 0, "Tài khoản Zalo", "Zalo Account"),
+            (thread(true, false, "", "g1"), 5, "5 thành viên", "5 members"),
+            (thread(true, false, "", "g1"), 0, "Nhóm", "Group"),
+            (thread(false, true, "1", "oa"), 0, "Tài khoản Zalo OA", "Zalo Official Account"),
+        ];
+        for (th, total, vi, en) in &cases {
+            assert_eq!(identity_sub(th, *total, Vi), *vi);
+            assert_eq!(identity_sub(th, *total, En), *en);
+        }
     }
 
     #[test]
@@ -1164,8 +1158,13 @@ mod tests {
         assert!(photo_is_video("chat.video.msg"));
         assert!(!photo_is_video("chat.photo"));
         assert!(!photo_is_video(""));
-        assert_eq!(person_sub("u1", true, "u1"), "Đây là bạn");
-        assert_eq!(person_sub("u2", true, "u1"), "Quản trị nhóm");
-        assert_eq!(person_sub("u3", false, "u1"), "Thành viên");
+        for (lang, you, admin, member) in [
+            (crate::i18n::Lang::Vi, "Đây là bạn", "Quản trị nhóm", "Thành viên"),
+            (crate::i18n::Lang::En, "This is you", "Group admin", "Member"),
+        ] {
+            assert_eq!(person_sub("u1", true, "u1", lang), you);
+            assert_eq!(person_sub("u2", true, "u1", lang), admin);
+            assert_eq!(person_sub("u3", false, "u1", lang), member);
+        }
     }
 }
