@@ -425,6 +425,44 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
+    // Lối tắt mở hội thoại Cloud.
+    let st_cloud = store.clone();
+    let btn_cloud = rail_nav_btn(
+        "rail-btn-my-documents",
+        t(lang, "Tài liệu của tôi", "My Documents"),
+        IconKind::Cloud,
+        20.0,
+        13.0,
+        false,
+        false,
+        None,
+        false,
+        pal,
+        move |_, cx| match chat_actions::resolve_cloud_id(st_cloud.read(cx)) {
+            Some(cid) => {
+                st_cloud.update(cx, |s, cx| {
+                    s.chat_menu = false;
+                    s.show_info = false;
+                    s.rail_tab = 0;
+                    cx.notify();
+                });
+                chat_actions::select_thread(st_cloud.clone(), cid, cx);
+            }
+            None => st_cloud.update(cx, |s, cx| {
+                let lang = s.lang();
+                s.show_toast(
+                    t(
+                        lang,
+                        "Chưa tìm thấy hội thoại Cloud / My Documents",
+                        "Cloud / My Documents chat not found",
+                    ),
+                    true,
+                    cx,
+                );
+            }),
+        },
+    );
+
     // Dưới cùng: duy nhất nút Thiết lập Zalux (42×42 bo 11px)
     // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
     // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
@@ -558,6 +596,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(tab_contacts)
         .child(tab_notifs)
         .child(tab_trash)
+        .child(btn_cloud)
         .child(div().flex_1())
         .child(btn_settings)
         .into_any_element()
