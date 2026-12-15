@@ -7,7 +7,7 @@
 //!   1: Bạn bè (`UserPlus` — tự nạp danh bạ & lời mời khi bấm)
 //!   2: Thông báo (`Bell` + huy hiệu đỏ thông báo chưa xem — tự nạp thông báo khi bấm)
 //!   4: Thùng rác (`Trash` + huy hiệu phụ số tin trong thùng rác — tự làm mới bộ đệm khi bấm)
-//! - Dưới cùng: `flex_1()` spacer và duy nhất nút **Thiết lập Zalux** (`Settings`).
+//! - Dưới cùng: `flex_1()` spacer, lối tắt **Tài liệu của tôi** (`Cloud`) rồi nút **Thiết lập Zalux** (`Settings`), cùng cỡ 42×42 bo 11px.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -198,7 +198,7 @@ fn rail_nav_btn(
     btn.into_any_element()
 }
 
-/// Dựng thanh điều hướng dọc 64px bên trái (đúng 4 tab + avatar trên cùng + Thiết lập dưới cùng).
+/// Dựng thanh điều hướng dọc 64px bên trái (đúng 4 tab + avatar trên cùng + Cloud & Thiết lập dưới cùng).
 pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App) -> AnyElement {
     let (
         lang,
@@ -214,6 +214,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         has_update_notice,
         update_ready,
         update_version,
+        cloud_active,
     ) = {
         let s = store.read(cx);
         let pal = palette(&s.shell_settings.theme);
@@ -233,6 +234,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             crate::system::updater::UpdatePhase::ReadyToRestart { .. }
         );
         let update_version = s.update_state.available_version().map(str::to_string);
+        let cloud_active = s.rail_tab == 0
+            && chat_actions::resolve_cloud_id(s)
+                .is_some_and(|c| s.active.as_deref() == Some(c.as_str()));
         (
             s.lang(),
             pal,
@@ -247,6 +251,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             has_update_notice,
             update_ready,
             update_version,
+            cloud_active,
         )
     };
 
@@ -425,16 +430,16 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Lối tắt mở hội thoại Cloud.
+    // Cụm dưới: lối tắt Cloud ngay trên Thiết lập, cùng cỡ 42×42 / bo 11 / icon 19.
     let st_cloud = store.clone();
     let btn_cloud = rail_nav_btn(
         "rail-btn-my-documents",
         t(lang, "Tài liệu của tôi", "My Documents"),
         IconKind::Cloud,
-        20.0,
-        13.0,
-        false,
-        false,
+        19.0,
+        11.0,
+        cloud_active,
+        true,
         None,
         false,
         pal,
@@ -463,7 +468,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Dưới cùng: duy nhất nút Thiết lập Zalux (42×42 bo 11px)
+    // Dưới cùng: nút Thiết lập Zalux (42×42 bo 11px)
     // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
     // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
     let st_settings = store.clone();
@@ -596,8 +601,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(tab_contacts)
         .child(tab_notifs)
         .child(tab_trash)
-        .child(btn_cloud)
         .child(div().flex_1())
+        .child(btn_cloud)
         .child(btn_settings)
         .into_any_element()
 }
