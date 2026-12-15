@@ -2527,11 +2527,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 .get("last_online")
                 .and_then(|x| x.as_i64())
                 .unwrap_or(0);
-            let p_opt = if last_online > 0 {
-                api::format_last_online(last_online)
-            } else {
-                None
-            };
+            if last_online <= 0 {
+                return;
+            }
+            let p_opt = api::format_last_online(last_online);
             api::note_friend_presence(&tid, p_opt.clone());
             let p = p_opt.unwrap_or_default();
             store.update(cx, |s, cx| {
