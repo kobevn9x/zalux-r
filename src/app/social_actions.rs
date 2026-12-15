@@ -2266,13 +2266,14 @@ pub fn toggle_thread_label_now(
 }
 
 pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
-    let (logged_in, sess_gen) = {
+    let (sess_gen, through_ts) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen)
+        if !s.logged_in {
+            return;
+        }
+        let ts = s.threads.iter().find(|t| t.id == tid).map_or(0, |t| t.last_ts);
+        (s.session_gen, ts)
     };
-    if !logged_in {
-        return;
-    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res = spawn_bg(async move { api::delete_conversation(&tid_bg).await }).await;
@@ -2283,10 +2284,8 @@ pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
                         return false;
                     }
                     let lang = s.lang();
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        s.active = None;
-                        s.messages.clear();
-                    }
+                    s.apply_deleted_history(&tid, through_ts);
+                    s.sync_unread_badge();
                     s.show_toast(
                         t(
                             lang,

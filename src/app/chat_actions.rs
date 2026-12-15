@@ -724,6 +724,13 @@ pub fn open_direct_chat_with_hint(
     }
 }
 
+fn first_thread_to_open(threads: &[api::Thread]) -> Option<String> {
+    threads
+        .iter()
+        .find(|t| !t.hidden && crate::ui::sidebar::is_active_conversation(t, None))
+        .map(|t| t.id.clone())
+}
+
 /// Tầng 1 tức thì (< 10ms): dựng danh sách hội thoại + mở hội thoại đầu từ SQLite cục bộ.
 pub fn hydrate_threads_local_instant(store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -740,7 +747,7 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
     if skip {
         return;
     }
-    let local = spawn_bg(api::threads_local_instant_async())
+    let mut local = spawn_bg(api::threads_local_instant_async())
         .await
         .unwrap_or_default();
     if local.is_empty() {
@@ -757,8 +764,9 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         if !valid {
             return None;
         }
+        store.update(cx, |s, _| s.filter_deleted_previews(&mut local));
         let first = if active_none {
-            local.iter().find(|t| !t.hidden).map(|t| t.id.clone())
+            first_thread_to_open(&local)
         } else {
             None
         };
@@ -839,6 +847,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 if !valid {
                     return None;
                 }
+                store.update(cx, |s, _| s.filter_deleted_previews(&mut list));
                 let (active, prev_by_id, active_max_msg_ts) = {
                     let s = store.read(cx);
                     let prev_map: HashMap<String, api::Thread> = s
@@ -959,7 +968,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         .map(|t| t.id.clone())
                 });
                 let first_to_open = if active.is_none() {
-                    list.iter().find(|t| !t.hidden).map(|f| f.id.clone())
+                    first_thread_to_open(&list)
                 } else {
                     None
                 };
@@ -8030,6 +8039,86 @@ mod mention_tests {
             &mut refreshed,
         );
         assert!(!clear);
+    }
+
+    #[test]
+    fn deleted_oa_stays_out_of_sidebar_until_a_new_message() {
+        use super::{api, first_thread_to_open, AppStore};
+        use crate::ui::sidebar::is_active_conversation;
+
+        let oa = api::Thread {
+            id: "oa".into(),
+            oa: true,
+            last: "Thông báo cũ".into(),
+            last_ts: 11,
+            unread: 1,
+            ..Default::default()
+        };
+        let mut s = AppStore::new();
+        s.threads.push(oa.clone());
+        s.active = Some(oa.id.clone());
+        s.messages.push(api::Message::default());
+        s.unread_mentions.insert(oa.id.clone());
+        s.apply_deleted_history(&oa.id, 11);
+        assert!(s.active.is_none() && s.messages.is_empty());
+        assert!(s.unread_mentions.is_empty());
+        assert!(!is_active_conversation(&s.threads[0], s.active.as_deref()));
+        assert_eq!(s.threads[0].last_ts, 0);
+
+        let mut stale = vec![oa.clone()];
+        s.filter_deleted_previews(&mut stale);
+        assert_eq!(first_thread_to_open(&stale), None);
+        stale.push(api::Thread {
+            id: "cloud".into(),
+            cloud: true,
+            ..Default::default()
+        });
+        assert_eq!(first_thread_to_open(&stale).as_deref(), Some("cloud"));
+
+        let mut fresh = vec![api::Thread {
+            last_ts: 12,
+            last: "Tin mới".into(),
+            ..oa
+        }];
+        s.filter_deleted_previews(&mut fresh);
+        assert_eq!(first_thread_to_open(&fresh).as_deref(), Some("oa"));
+        assert_eq!(fresh[0].last, "Tin mới");
+    }
+
+    #[test]
+    fn deleting_oa_preserves_live_messages_and_other_open_chat() {
+        use super::{api, AppStore};
+
+        let mut s = AppStore::new();
+        s.threads.push(api::Thread {
+            id: "oa".into(),
+            oa: true,
+            last: "Tin mới".into(),
+            last_ts: 12,
+            ..Default::default()
+        });
+        s.active = Some("oa".into());
+        for ts in [11, 12] {
+            s.messages.push(api::Message {
+                ts,
+                ..Default::default()
+            });
+        }
+        s.apply_deleted_history("oa", 11);
+        assert_eq!(s.threads[0].last, "Tin mới");
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.messages[0].ts, 12);
+
+        let mut other_account = s.threads.clone();
+        s.active = Some("other".into());
+        s.apply_deleted_history("oa", 12);
+        assert_eq!(s.active.as_deref(), Some("other"));
+        assert_eq!(s.messages.len(), 1);
+        assert!(s.threads[0].last.is_empty());
+
+        s.reset_account_session_state();
+        s.filter_deleted_previews(&mut other_account);
+        assert_eq!(other_account[0].last, "Tin mới");
     }
 
     #[test]

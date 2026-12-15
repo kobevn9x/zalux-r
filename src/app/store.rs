@@ -49,6 +49,8 @@ pub struct AppStore {
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
+    /// Mốc tin đã xoá trong phiên, tránh khôi phục preview từ bản đồng bộ cũ.
+    cleared_thread_ts: HashMap<String, i64>,
     pub active: Option<String>,
     pub messages: Vec<api::Message>,
     pub messages_rev: u64,
@@ -323,6 +325,7 @@ impl AppStore {
             qr_avatar: String::new(),
             qr_auto_retries: 0,
             threads: Vec::new(),
+            cleared_thread_ts: HashMap::new(),
             active: None,
             messages: Vec::new(),
             messages_rev: 0,
@@ -976,6 +979,7 @@ impl AppStore {
         self.pin_matched_tids.clear();
 
         self.threads.clear();
+        self.cleared_thread_ts.clear();
         self.active = None;
         self.messages.clear();
         self.loading_threads = false;
@@ -1375,6 +1379,57 @@ impl AppStore {
             api::save_notif_read_state(self.notifs_seen_ts, &self.notifs_read_ids);
         }
         changed
+    }
+
+    fn clear_thread_preview(t: &mut api::Thread) {
+        t.last.clear();
+        t.last_ts = 0;
+        t.last_mine = false;
+        t.last_sender.clear();
+        t.last_reaction = None;
+        t.has_my_msg = false;
+        t.unread = 0;
+    }
+
+    pub fn apply_deleted_history(&mut self, tid: &str, through_ts: i64) {
+        let thread = self.threads.iter_mut().find(|t| t.id == tid);
+        // Giữ tin mới đến trong lúc chờ deleteconver.
+        let has_newer = thread.as_ref().is_some_and(|t| t.last_ts > through_ts);
+        if !has_newer {
+            if let Some(t) = thread {
+                Self::clear_thread_preview(t);
+            }
+            let ts = self.cleared_thread_ts.entry(tid.to_string()).or_default();
+            *ts = (*ts).max(through_ts);
+            self.unread_mentions.remove(tid);
+            self.dismiss_peek_bubble(tid, false);
+        }
+        if self.active.as_deref() == Some(tid) {
+            self.chat_seq = self.chat_seq.wrapping_add(1);
+            self.loading_chat = false;
+            if has_newer {
+                self.messages.retain(|m| m.ts > through_ts);
+            } else {
+                self.active = None;
+                self.messages.clear();
+            }
+            self.bump_messages_rev();
+        }
+    }
+
+    pub fn filter_deleted_previews(&mut self, threads: &mut [api::Thread]) {
+        if self.cleared_thread_ts.is_empty() {
+            return;
+        }
+        for t in threads {
+            if let Some(&ts) = self.cleared_thread_ts.get(&t.id) {
+                if t.last_ts > ts {
+                    self.cleared_thread_ts.remove(&t.id);
+                } else {
+                    Self::clear_thread_preview(t);
+                }
+            }
+        }
     }
 
     pub fn sync_unread_badge(&self) {
