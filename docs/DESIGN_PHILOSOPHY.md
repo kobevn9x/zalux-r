@@ -8,7 +8,7 @@ Tài liệu này mô tả triết lý giao diện và các chuẩn mực tương
 
 - **Thanh điều hướng trái (Rail) phân tầng rõ & tối giản:**
   - **Cụm trên** dành cho các không gian làm việc / tab điều hướng cốt lõi (`Tin nhắn`, `Danh bạ`, `Thông báo`, `Thùng rác`).
-  - **Cụm dưới** (tách bởi khoảng trống phía trên `Thiết lập`) chỉ đặt các lối tắt nền tảng thiết yếu quen thuộc (như *Tài liệu của tôi / Cloud* ngay trên icon `Thiết lập`, tương đồng Zalo gốc), phải căn đúng kích thước nút & độ lớn quang học đồng đều với nút `Thiết lập` (`42×42`, bo `11px`, icon ~`19px`) để không tạo cảm giác lệch. Không gắn các lối tắt hội thoại cá nhân tuỳ tiện hay tiện ích rời rạc lên Rail.
+  - **Cụm dưới** (tách bởi khoảng trống phía trên `Thiết lập`) chỉ đặt các lối tắt nền tảng thiết yếu quen thuộc (như *Tài liệu của tôi / Cloud* ngay trên icon `Thiết lập`, tương đồng Zalo gốc), phải dùng kiểu phẳng (không khung border) và cùng cỡ với 4 nút điều hướng phía trên (`42×42`, bo `13px`, icon ~`20px`); chỉ nút `Thiết lập` ở đáy giữ kiểu đóng khung làm điểm neo hệ thống, tránh cụm đáy nặng và lệch. Tại mọi thời điểm chỉ một nút điều hướng sáng (mở Cloud thì nút Tin nhắn tắt). Không gắn các lối tắt hội thoại cá nhân tuỳ tiện hay tiện ích rời rạc lên Rail.
 - **Đặt thao tác đúng ngữ cảnh:** Ưu tiên menu chuột phải, thanh thao tác nổi khi hover, ô tìm kiếm nhanh hoặc menu Avatar thay vì nhân đôi cùng một nút ở nhiều vị trí.
 - **Không phô bày rườm rà:** Ví dụ với tính năng đa cửa sổ/đa hồ sơ, giữ một biểu tượng System Tray gọn gàng như bình thường với menu chọn tài khoản, không nhân bản nhiều icon hay vẽ thêm nhãn màu thừa lên cửa sổ.
 

@@ -319,7 +319,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         IconKind::Chat,
         20.0,
         13.0,
-        current_tab == 0,
+        current_tab == 0 && !cloud_active,
         false,
         format_badge(total_unread),
         false,
@@ -430,16 +430,16 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Cụm dưới: lối tắt Cloud ngay trên Thiết lập, cùng cỡ 42×42 / bo 11 / icon 19.
+    // Flat Cloud shortcut above Settings, same size as the nav tabs.
     let st_cloud = store.clone();
     let btn_cloud = rail_nav_btn(
         "rail-btn-my-documents",
         t(lang, "Tài liệu của tôi", "My Documents"),
         IconKind::Cloud,
-        19.0,
-        11.0,
+        20.0,
+        13.0,
         cloud_active,
-        true,
+        false,
         None,
         false,
         pal,
