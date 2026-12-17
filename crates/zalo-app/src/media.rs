@@ -1197,6 +1197,7 @@ impl AppCore {
             disk_total_bytes,
             disk_free_bytes,
             db_bytes,
+            wallpaper_bytes: dir_usage(&acc_dir.join("wallpapers"), false).0,
             thumbs_bytes: 0,
             thumbs_count: 0,
             files_bytes,
@@ -1406,6 +1407,7 @@ impl AppCore {
             disk_total_bytes,
             disk_free_bytes,
             db_bytes,
+            wallpaper_bytes: dir_usage(&acc_dir.join("wallpapers"), false).0,
             thumbs_bytes,
             thumbs_count,
             files_bytes,
@@ -3193,6 +3195,8 @@ pub struct AccountStorageSummary {
     pub disk_total_bytes: u64,
     pub disk_free_bytes: u64,
     pub db_bytes: u64,
+    #[serde(default)]
+    pub wallpaper_bytes: u64,
     pub thumbs_bytes: u64,
     pub thumbs_count: usize,
     pub files_bytes: u64,
@@ -3553,6 +3557,27 @@ mod tests {
         let p2 = next_available_download_path(&dir, "baocao.pdf");
         assert_eq!(p2.file_name().unwrap(), "baocao (2).pdf");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_counts_once_and_survives_cache_cleanup_and_reopen() {
+        let (core, dir) = test_core("wallpaper");
+        core.db.switch_account(&dir, "1001").unwrap();
+        let g = core.db.current_db_gen();
+        let data = Some((b"image".as_slice(), crate::db::wallpaper::Effects::default()));
+        core.db.set_wallpaper("1001", g, None, data).unwrap();
+        core.db.set_wallpaper("1001", g, Some("t1"), data).unwrap();
+        assert_eq!(core.storage_summary_fast().wallpaper_bytes, 5);
+        let summary = core.storage_summary();
+        assert_eq!(summary.wallpaper_bytes, 5);
+        assert_eq!(summary.files_bytes, 0);
+        core.clear_account_storage(&["t1".into()], "all", true, true);
+        drop(core);
+        let db = crate::db::Db::open_for_account(&dir, "1001").unwrap();
+        let saved = db.wallpaper("1001", db.current_db_gen(), Some("t1")).unwrap();
+        assert_eq!(saved.unwrap().0, b"image");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

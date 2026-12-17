@@ -23,7 +23,7 @@ use crate::app::{
     read_clipboard_media,
     spawn_bg, trim_c_heap_throttled,
 };
-use crate::{emoji_shortcode, i18n, reaction, system};
+use crate::{i18n, message_code, reaction, system};
 
 /// Số tin gần nhất nạp tức thì khi mở hội thoại (khớp `api::INITIAL_HISTORY_LIMIT` = 35).
 pub const INITIAL_CHAT_LIMIT: usize = api::INITIAL_HISTORY_LIMIT as usize;
@@ -729,10 +729,24 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
     if skip {
         return;
     }
-    let mut local = spawn_bg(api::threads_local_instant_async())
-        .await
-        .unwrap_or_default();
+    let (mut local, aliases_opt) = match spawn_bg(async {
+        let local = api::threads_local_instant_async().await;
+        let aliases = tokio::task::spawn_blocking(api::user_aliases).await.ok();
+        (local, aliases)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => (Vec::new(), None),
+    };
     if local.is_empty() {
+        if let Some(aliases) = aliases_opt.filter(|m| !m.is_empty()) {
+            store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen && s.set_user_aliases(aliases) {
+                    cx.notify();
+                }
+            });
+        }
         return;
     }
     let first_id = cx.update(|cx| {
@@ -762,6 +776,9 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         store.update(cx, |s, cx| {
             s.conv_labels = labels;
             s.threads = local;
+            if let Some(aliases) = aliases_opt {
+                s.set_user_aliases(aliases);
+            }
             s.sync_unread_badge();
             cx.notify();
         });
@@ -771,7 +788,7 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
     if let Some(fid) = first_id {
         cx.update(|cx| {
             let s = store.read(cx);
-            if s.logged_in && s.session_gen == sess_gen {
+            if s.logged_in && s.session_gen == sess_gen && !s.mobile_layout {
                 select_thread(store.clone(), fid, cx);
             }
         });
@@ -811,7 +828,25 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
     if !started {
         return;
     }
-    let res = spawn_bg(api::threads()).await;
+    let (res, aliases_opt) = match spawn_bg(async {
+        let threads_res = api::threads().await;
+        // `api::threads()` gọi `get_aliases().await` và nạp `ALIAS_CACHE` trên RAM,
+        // nên đọc `api::user_aliases` sau khi `threads()` hoàn tất để tránh race đọc cache cũ/rỗng.
+        let aliases_res = tokio::task::spawn_blocking(api::user_aliases).await;
+        (threads_res, aliases_res)
+    })
+    .await
+    {
+        Ok((threads_res, aliases_res)) => (Ok(threads_res), aliases_res.ok()),
+        Err(e) => (Err(e), None),
+    };
+    if let Some(aliases) = aliases_opt {
+        store.update(cx, |s, cx| {
+            if s.logged_in && s.session_gen == sess_gen && s.set_user_aliases(aliases) {
+                cx.notify();
+            }
+        });
+    }
     match res {
         Ok(Ok(mut list)) => {
             let outcome = cx.update(|cx| {
@@ -1026,7 +1061,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
             if let Some(first_id) = first_to_open {
                 cx.update(|cx| {
                     let s = store.read(cx);
-                    if s.logged_in && s.session_gen == sess_gen {
+                    if s.logged_in && s.session_gen == sess_gen && !s.mobile_layout {
                         select_thread(store.clone(), first_id, cx);
                     }
                 });
@@ -2588,9 +2623,7 @@ pub fn send_pending_with_caption(
         }
         if !caption.is_empty() && !caption_attached {
             // Gửi caption vào đúng `tid` ban đầu, tuyệt đối không đọc `s.active` nếu người dùng đã chuyển hội thoại.
-            let text = emoji_shortcode::to_zalo_wire_emoticons(
-                &emoji_shortcode::convert_all_shortcodes(caption.trim()),
-            );
+            let text = message_code::wire_text(caption.trim());
             // #0111: caption >2000 UTF-16 phải tách chuỗi tin nối tiếp như text
             // thường (#0099) — gửi nguyên caption một lần sẽ bị server từ chối.
             let mut caption_sent = 0usize;
@@ -2876,9 +2909,7 @@ pub fn send_text_payload(
         let text = if rich_styles.is_some() {
             compiled_text
         } else {
-            emoji_shortcode::to_zalo_wire_emoticons(&emoji_shortcode::convert_all_shortcodes(
-                &compiled_text,
-            ))
+            message_code::wire_text(&compiled_text)
         };
 
         s.draft.clear();
@@ -7773,7 +7804,8 @@ pub(crate) fn build_group_mentions_json(
 
     let mut items = Vec::new();
     let mut scan = 0usize;
-    while let Some(rel) = text[scan..].find('@') {
+    let plain = message_code::prose(text);
+    while let Some(rel) = plain[scan..].find('@') {
         let at_idx = scan + rel;
         if !is_before_ok(at_idx) {
             scan = at_idx + 1;
@@ -7915,6 +7947,15 @@ mod pending_text_tests {
 mod mention_tests {
     use super::build_group_mentions_json;
     use crate::api::GroupMember;
+
+    #[test]
+    fn code_does_not_ping_the_group_or_shift_following_mentions() {
+        let text = "`@All`\n```sql\nSELECT '@All'\n```\n🐾 @All";
+        let items = build_group_mentions_json(text, &[]).unwrap();
+        let start = text[..text.rfind('@').unwrap()].encode_utf16().count();
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        assert_eq!(items[0]["pos"], start);
+    }
 
     #[test]
     fn builds_utf16_group_mentions_for_all_and_members() {

@@ -50,6 +50,29 @@ pub fn current_session_gen() -> u64 {
     core().current_session_gen()
 }
 
+pub fn wallpaper_db_gen() -> u64 {
+    core().db.current_db_gen()
+}
+
+pub use zalo_app::db::wallpaper::{Effects as WallpaperEffects, MAX_BYTES as WALLPAPER_MAX_BYTES};
+
+pub fn load_wallpaper(
+    uid: &str,
+    db_gen: u64,
+    tid: Option<&str>,
+) -> Result<Option<(Vec<u8>, WallpaperEffects)>, String> {
+    core().db.wallpaper(uid, db_gen, tid)
+}
+
+pub fn save_wallpaper(
+    uid: &str,
+    db_gen: u64,
+    tid: Option<&str>,
+    value: Option<(&[u8], WallpaperEffects)>,
+) -> Result<(), String> {
+    core().db.set_wallpaper(uid, db_gen, tid, value)
+}
+
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
     shared().events.lock().ok()?.take()
 }
@@ -5079,6 +5102,11 @@ pub async fn user_profile(uid: &str) -> Result<UserProfileDetail, String> {
     core().user_profile(uid).await.map(|v| user_profile_from(&v))
 }
 
+/// Map uid -> alias; có thể chạm đĩa, gọi trong `spawn_bg`.
+pub fn user_aliases() -> HashMap<String, String> {
+    core().cached_aliases_for_session()
+}
+
 pub async fn friends_list() -> Result<Vec<FriendItem>, String> {
     friends_list_refresh(false).await
 }
@@ -6622,14 +6650,33 @@ impl EmojiCellCache {
 struct EmojiSheetSlot {
     sheet: Option<image::DynamicImage>,
     last_used: std::time::Instant,
-    reaper_active: bool,
+}
+
+struct NotoExtraItem {
+    code: String,
+    group: String,
+    col: u32,
+    row: u32,
+}
+
+struct NotoExtraPack {
+    sprite_path: std::path::PathBuf,
+    cols: u32,
+    rows: u32,
+    items: Vec<NotoExtraItem>,
+    name_by_code: HashMap<String, String>,
 }
 
 static EMOJI_PACK: OnceLock<EmojiPack> = OnceLock::new();
 static EMOJI_MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
 static EMOJI_SPRITE_META: OnceLock<EmojiSpriteMeta> = OnceLock::new();
 static EMOJI_SHEET: OnceLock<Mutex<EmojiSheetSlot>> = OnceLock::new();
+static NOTO_EXTRA_PACK: OnceLock<Option<NotoExtraPack>> = OnceLock::new();
+static NOTO_EXTRA_SHEET: OnceLock<Mutex<EmojiSheetSlot>> = OnceLock::new();
+static NOTO_EXTRA_CELLS: OnceLock<Mutex<EmojiCellCache>> = OnceLock::new();
 static EMOJI_CELLS: OnceLock<Mutex<EmojiCellCache>> = OnceLock::new();
+static EMOJI_REAPER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static ZASSET_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn emoji_sheet_slot() -> &'static Mutex<EmojiSheetSlot> {
@@ -6637,7 +6684,15 @@ fn emoji_sheet_slot() -> &'static Mutex<EmojiSheetSlot> {
         Mutex::new(EmojiSheetSlot {
             sheet: None,
             last_used: std::time::Instant::now(),
-            reaper_active: false,
+        })
+    })
+}
+
+fn noto_extra_sheet_slot() -> &'static Mutex<EmojiSheetSlot> {
+    NOTO_EXTRA_SHEET.get_or_init(|| {
+        Mutex::new(EmojiSheetSlot {
+            sheet: None,
+            last_used: std::time::Instant::now(),
         })
     })
 }
@@ -6646,46 +6701,253 @@ fn emoji_cells_cache() -> &'static Mutex<EmojiCellCache> {
     EMOJI_CELLS.get_or_init(|| Mutex::new(EmojiCellCache::new()))
 }
 
+fn noto_extra_cells_cache() -> &'static Mutex<EmojiCellCache> {
+    NOTO_EXTRA_CELLS.get_or_init(|| Mutex::new(EmojiCellCache::new()))
+}
+
 fn drop_emoji_sheet() {
     if let Ok(mut slot) = emoji_sheet_slot().lock() {
         slot.sheet = None;
     }
+    if let Ok(mut slot) = noto_extra_sheet_slot().lock() {
+        slot.sheet = None;
+    }
 }
 
-fn spawn_emoji_sheet_reaper() {
+fn ensure_emoji_sheet_reaper() {
+    use std::sync::atomic::Ordering;
+    if EMOJI_REAPER_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("emoji-sheet-reaper".to_string())
         .spawn(|| {
             let idle_limit = std::time::Duration::from_secs(EMOJI_SHEET_IDLE_SECS);
             loop {
-                let sleep_for = {
-                    let Ok(mut slot) = emoji_sheet_slot().lock() else {
-                        return;
+                let mut next_sleep: Option<std::time::Duration> = None;
+                for slot_mtx in [emoji_sheet_slot(), noto_extra_sheet_slot()] {
+                    let Ok(mut slot) = slot_mtx.lock() else {
+                        continue;
                     };
                     if slot.sheet.is_none() {
-                        slot.reaper_active = false;
-                        return;
+                        continue;
                     }
                     let elapsed = slot.last_used.elapsed();
                     if elapsed >= idle_limit {
                         slot.sheet = None;
-                        slot.reaper_active = false;
-                        return;
+                    } else {
+                        let rem = idle_limit - elapsed;
+                        next_sleep = Some(match next_sleep {
+                            Some(prev) => prev.min(rem),
+                            None => rem,
+                        });
                     }
-                    idle_limit - elapsed
-                };
-                std::thread::sleep(sleep_for);
+                }
+                if let Some(sleep_for) = next_sleep {
+                    std::thread::sleep(sleep_for);
+                    continue;
+                }
+                EMOJI_REAPER_RUNNING.store(false, Ordering::Release);
+                // Kiểm tra lại 1 lượt sau khi hạ cờ để không lỡ sheet vừa nạp song song.
+                let any_loaded = [emoji_sheet_slot(), noto_extra_sheet_slot()]
+                    .into_iter()
+                    .any(|m| m.lock().map(|s| s.sheet.is_some()).unwrap_or(false));
+                if !any_loaded
+                    || EMOJI_REAPER_RUNNING
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    return;
+                }
             }
         });
     if spawned.is_err() {
-        if let Ok(mut slot) = emoji_sheet_slot().lock() {
-            slot.reaper_active = false;
-        }
+        EMOJI_REAPER_RUNNING.store(false, Ordering::Release);
     }
 }
 
 fn ecell_disk_path(col: u32, row: u32) -> Option<std::path::PathBuf> {
     thumbs_dir().map(|d| d.join("ecell").join(format!("{col}_{row}.png")))
+}
+
+fn noto_ecell_disk_path(col: u32, row: u32) -> Option<std::path::PathBuf> {
+    thumbs_dir().map(|d| d.join("ecell").join(format!("noto_{col}_{row}.png")))
+}
+
+fn noto_extra_candidates(filename: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        out.push(cwd.join("ui/assets").join(filename));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        let mut depth = 0;
+        while let Some(d) = dir {
+            out.push(d.join("ui/assets").join(filename));
+            out.push(d.join("share/zalux-r/ui/assets").join(filename));
+            dir = d.parent();
+            depth += 1;
+            if depth >= 6 {
+                break;
+            }
+        }
+    }
+    out.push(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("ui/assets")
+            .join(filename),
+    );
+    if let Ok(d) = zalo_app::default_data_dir() {
+        out.push(d.join(filename));
+    }
+    out
+}
+
+fn noto_extra_pack() -> Option<&'static NotoExtraPack> {
+    NOTO_EXTRA_PACK
+        .get_or_init(|| {
+            let raw_json = noto_extra_candidates("emoji-noto-extra.json")
+                .into_iter()
+                .find_map(|p| std::fs::read_to_string(p).ok())?;
+            let sprite_path = noto_extra_candidates("emoji-noto-extra.webp")
+                .into_iter()
+                .find(|p| p.is_file())?;
+            let parsed: Value = serde_json::from_str(&raw_json).ok()?;
+            let cols = parsed.get("cols").and_then(|v| v.as_u64())? as u32;
+            let rows = parsed.get("rows").and_then(|v| v.as_u64())? as u32;
+            let arr = parsed.get("items").and_then(|v| v.as_array())?;
+            if cols == 0 || rows == 0 || arr.is_empty() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            let mut name_by_code = HashMap::with_capacity(arr.len());
+            for v in arr {
+                let Some(code) = v.get("code").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let Some(col) = v.get("col").and_then(|x| x.as_u64()).map(|n| n as u32) else {
+                    continue;
+                };
+                let Some(row) = v.get("row").and_then(|x| x.as_u64()).map(|n| n as u32) else {
+                    continue;
+                };
+                if col >= cols || row >= rows || code.is_empty() {
+                    continue;
+                }
+                let code = code.to_string();
+                let name = v
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let group = v
+                    .get("group")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Biểu tượng")
+                    .to_string();
+                if !name.is_empty() {
+                    name_by_code.insert(code.clone(), name);
+                }
+                items.push(NotoExtraItem {
+                    code,
+                    group,
+                    col,
+                    row,
+                });
+            }
+            if items.is_empty() {
+                return None;
+            }
+            Some(NotoExtraPack {
+                sprite_path,
+                cols,
+                rows,
+                items,
+                name_by_code,
+            })
+        })
+        .as_ref()
+}
+
+pub fn parse_noto_pos(pos: &str) -> Option<(u32, u32)> {
+    let rest = pos.trim().strip_prefix("noto:")?;
+    let (c, r) = rest.split_once(',')?;
+    Some((c.trim().parse().ok()?, r.trim().parse().ok()?))
+}
+
+fn noto_pos_key(col: u32, row: u32) -> String {
+    format!("noto:{col},{row}")
+}
+
+fn is_zalo_native_unicode(code: &str) -> bool {
+    let stripped = code.replace('\u{fe0f}', "");
+    ZALO_NATIVE_SPRITES
+        .iter()
+        .any(|&(uni, _)| uni == code || uni.replace('\u{fe0f}', "") == stripped)
+}
+
+fn strip_emoji_skin_tones(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !('\u{1F3FB}'..='\u{1F3FF}').contains(&c))
+        .collect()
+}
+
+fn is_emoji_modifier_char(c: char) -> bool {
+    c == '\u{fe0f}' || c == '\u{200d}' || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+/// Cắt và cache PNG 64×64 cho ô bổ sung Google Noto Color Emoji (`"noto:col,row"`).
+pub fn noto_extra_cell_png(col: u32, row: u32) -> Option<Vec<u8>> {
+    let pack = noto_extra_pack()?;
+    if col >= pack.cols || row >= pack.rows {
+        return None;
+    }
+    let cache = noto_extra_cells_cache();
+    if let Ok(guard) = cache.lock() {
+        if let Some(b) = guard.get(&(col, row)) {
+            return Some(b.clone());
+        }
+    }
+    let disk_path = noto_ecell_disk_path(col, row);
+    if let Some(ref p) = disk_path {
+        if let Ok(bytes) = std::fs::read(p) {
+            if !bytes.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert((col, row), bytes.clone());
+                }
+                return Some(bytes);
+            }
+        }
+    }
+    let bytes = {
+        let mut slot = noto_extra_sheet_slot().lock().ok()?;
+        if slot.sheet.is_none() {
+            let raw = std::fs::read(&pack.sprite_path).ok()?;
+            let img = image::load_from_memory(&raw).ok()?;
+            slot.sheet = Some(img);
+        }
+        slot.last_used = std::time::Instant::now();
+        slot.sheet.as_ref().and_then(|sheet| {
+            let cw = (sheet.width() / pack.cols).max(1);
+            let ch = (sheet.height() / pack.rows).max(1);
+            let sub = sheet.crop_imm(col * cw, row * ch, cw, ch);
+            let mut buf = std::io::Cursor::new(Vec::new());
+            sub.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+            Some(buf.into_inner())
+        })
+    };
+    ensure_emoji_sheet_reaper();
+    let bytes = bytes?;
+    if let Some(ref p) = disk_path {
+        write_ecell_atomic(p, &bytes);
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((col, row), bytes.clone());
+    }
+    Some(bytes)
 }
 
 fn write_ecell_atomic(path: &std::path::Path, bytes: &[u8]) {
@@ -6726,9 +6988,12 @@ pub fn emoji_sprite_bytes() -> Option<(&'static str, Vec<u8>)> {
     (!bytes.is_empty()).then_some((meta.mime, bytes))
 }
 
-/// Giải mã chuỗi `pos` dạng CSS phần trăm (`"12.00% 45.00%"`) thành `(col, row)` trên
-/// lưới `EMOJI_SPRITE_META` và trả byte PNG 64×64 của ô emoji (dùng trực tiếp cho GPUI).
+/// Giải mã chuỗi `pos` dạng CSS phần trăm (`"12.00% 45.00%"`) hoặc khóa bổ sung Noto
+/// (`"noto:col,row"`) và trả byte PNG 64×64 của ô emoji (dùng trực tiếp cho GPUI).
 pub fn emoji_cell_png_for_pos(pos: &str) -> Option<Vec<u8>> {
+    if let Some((col, row)) = parse_noto_pos(pos) {
+        return noto_extra_cell_png(col, row);
+    }
     let meta = EMOJI_SPRITE_META.get()?;
     if meta.cols == 0 || meta.rows == 0 {
         return None;
@@ -6790,7 +7055,7 @@ pub fn emoji_cell_png(col: u32, row: u32) -> Option<Vec<u8>> {
             }
         }
     }
-    let (bytes, should_spawn_reaper) = {
+    let bytes = {
         let mut slot = emoji_sheet_slot().lock().ok()?;
         if slot.sheet.is_none() {
             let raw = std::fs::read(&meta.path).ok()?;
@@ -6798,12 +7063,7 @@ pub fn emoji_cell_png(col: u32, row: u32) -> Option<Vec<u8>> {
             slot.sheet = Some(img);
         }
         slot.last_used = std::time::Instant::now();
-        let mut spawn_reaper = false;
-        if !slot.reaper_active {
-            slot.reaper_active = true;
-            spawn_reaper = true;
-        }
-        let encoded = slot.sheet.as_ref().and_then(|sheet| {
+        slot.sheet.as_ref().and_then(|sheet| {
             let cw = sheet.width() / meta.cols;
             let ch = sheet.height() / meta.rows;
             if cw == 0 || ch == 0 {
@@ -6813,12 +7073,9 @@ pub fn emoji_cell_png(col: u32, row: u32) -> Option<Vec<u8>> {
             let mut buf = std::io::Cursor::new(Vec::new());
             sub.write_to(&mut buf, image::ImageFormat::Png).ok()?;
             Some(buf.into_inner())
-        });
-        (encoded, spawn_reaper)
+        })
     };
-    if should_spawn_reaper {
-        spawn_emoji_sheet_reaper();
-    }
+    ensure_emoji_sheet_reaper();
     let bytes = bytes?;
     if let Some(ref p) = disk_path {
         write_ecell_atomic(p, &bytes);
@@ -7174,6 +7431,21 @@ pub async fn emoji_pack() -> EmojiPack {
                 }
             }
         }
+        // Bổ sung bộ Google Noto Color Emoji (Unicode 9.0–15.1) CHỈ cho những emoji còn thiếu
+        // sau khi đã nạp 100% bộ Zalo + ZALO_NATIVE_SPRITES (tuyệt đối không ghi đè icon Zalo).
+        if let Some(extra) = noto_extra_pack() {
+            for item in &extra.items {
+                let pos = noto_pos_key(item.col, item.row);
+                map.entry(item.code.clone()).or_insert_with(|| pos.clone());
+                let stripped = item.code.replace('\u{fe0f}', "");
+                if stripped != item.code {
+                    map.entry(stripped).or_insert_with(|| pos.clone());
+                } else {
+                    map.entry(format!("{}\u{fe0f}", item.code))
+                        .or_insert_with(|| pos.clone());
+                }
+            }
+        }
         let _ = EMOJI_MAP.set(map);
         let _ = EMOJI_PACK.set(pack.clone());
     }
@@ -7369,6 +7641,35 @@ pub fn zalo_emoji_font_source() -> Option<(std::path::PathBuf, u32, u32, Vec<(u3
     Some((sprite_path, cols, rows, list))
 }
 
+/// Dữ liệu nguồn bổ sung (Google Noto Color Emoji Unicode 9.0–15.1) cho font màu `sbix`
+/// `"Zalo Emoji"`: chỉ lấy các emoji 1-codepoint chưa có trong nguồn Zalo chính để mọi
+/// ô text thuần GPUI (composer, tìm kiếm, chọn copy) hiển thị đầy đủ màu sắc nét.
+pub fn zalo_emoji_extra_font_source(
+) -> Option<(std::path::PathBuf, u32, u32, Vec<(u32, u32, u32)>)> {
+    let pack = noto_extra_pack()?;
+    let mut by_cp: HashMap<u32, (u32, u32)> = HashMap::with_capacity(pack.items.len());
+    for item in &pack.items {
+        if is_zalo_native_unicode(&item.code) {
+            continue;
+        }
+        let stripped = item.code.replace('\u{fe0f}', "");
+        let mut chars = stripped.chars();
+        let Some(ch) = chars.next() else {
+            continue;
+        };
+        if chars.next().is_some() || ch.is_ascii() {
+            continue;
+        }
+        by_cp.entry(ch as u32).or_insert((item.col, item.row));
+    }
+    let mut list: Vec<(u32, u32, u32)> = by_cp
+        .into_iter()
+        .map(|(cp, (c, r))| (cp, c, r))
+        .collect();
+    list.sort_unstable_by_key(|&(cp, _, _)| cp);
+    Some((pack.sprite_path.clone(), pack.cols, pack.rows, list))
+}
+
 /// Mã ẩn không hiển thị trong lưới emoji (bản legacy Zalo).
 pub const EMOJI_HIDDEN: &[&str] = &[":-|", ":+", ";8", "/-jj", "/-JJ"];
 /// Dải chỉ số (1-based) của nhóm mã chữ (alias) bị ẩn trong lưới.
@@ -7426,6 +7727,106 @@ pub fn zalo_emoji_rows(entries: &[EmojiEntry]) -> Vec<(usize, String, String)> {
     out
 }
 
+fn group_representative_index(group: &str) -> usize {
+    match group {
+        "Cảm xúc" => 1,
+        "Con người" => 86,
+        "Tự nhiên" => 290,
+        "Đồ ăn" => 437,
+        "Hoạt động" => 504,
+        "Du lịch" => 561,
+        "Đồ vật" => 676,
+        "Biểu tượng" => 854,
+        "Quốc gia" => 1124,
+        _ => 854,
+    }
+}
+
+/// Danh sách emoji cho Emoji Picker: giữ nguyên thứ tự chuẩn của `zalo_emoji_rows(entries)` và
+/// chèn thêm các emoji Unicode 9.0–15.1 (Google Noto Color Emoji) vào cuối đúng nhóm tương ứng
+/// (`Cảm xúc`, `Con người`, `Tự nhiên`, `Đồ ăn`, `Hoạt động`, `Du lịch`, `Đồ vật`, `Biểu tượng`, `Quốc gia`).
+pub fn emoji_picker_rows(entries: &[EmojiEntry]) -> Vec<(usize, String, String)> {
+    let base = zalo_emoji_rows(entries);
+    if base.is_empty() {
+        return base;
+    }
+    let Some(extra) = noto_extra_pack() else {
+        return base;
+    };
+
+    let mut seen_codes: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(base.len() + extra.items.len());
+    for (_, code, _) in &base {
+        seen_codes.insert(code.replace('\u{fe0f}', ""));
+    }
+
+    let mut extras_by_group: HashMap<&str, Vec<(usize, String, String)>> = HashMap::new();
+    for item in &extra.items {
+        if is_zalo_native_unicode(&item.code) {
+            continue;
+        }
+        let norm = item.code.replace('\u{fe0f}', "");
+        if !seen_codes.insert(norm) {
+            continue;
+        }
+        let grp_idx = group_representative_index(&item.group);
+        extras_by_group
+            .entry(item.group.as_str())
+            .or_default()
+            .push((grp_idx, item.code.clone(), noto_pos_key(item.col, item.row)));
+    }
+
+    let mut flushed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Nhóm tuần tự theo đúng thứ tự xuất hiện các nhóm trong `base`.
+    let mut grouped: Vec<(&'static str, Vec<(usize, String, String)>)> = Vec::new();
+    for row in base {
+        let grp = emoji_group_label(row.0);
+        if let Some((last_grp, bucket)) = grouped.last_mut() {
+            if *last_grp == grp {
+                bucket.push(row);
+                continue;
+            }
+        }
+        grouped.push((grp, vec![row]));
+    }
+    let mut merged = Vec::with_capacity(entries.len() + extra.items.len());
+    for (grp, mut bucket) in grouped {
+        merged.append(&mut bucket);
+        if flushed.insert(grp) {
+            if let Some(mut extras) = extras_by_group.remove(grp) {
+                merged.append(&mut extras);
+            }
+        }
+    }
+    // Nếu còn nhóm nào có extra nhưng chưa xuất hiện trong `base`, chèn vào cuối theo thứ tự chuẩn.
+    for grp in [
+        "Cảm xúc",
+        "Con người",
+        "Tự nhiên",
+        "Đồ ăn",
+        "Hoạt động",
+        "Du lịch",
+        "Đồ vật",
+        "Biểu tượng",
+        "Quốc gia",
+    ] {
+        if flushed.insert(grp) {
+            if let Some(mut extras) = extras_by_group.remove(grp) {
+                merged.append(&mut extras);
+            }
+        }
+    }
+    merged
+}
+
+/// Từ khoá tên tiếng Anh (chữ thường) của emoji bổ sung Google Noto để hỗ trợ tìm kiếm trong Picker.
+pub fn emoji_search_keywords(code: &str) -> Option<&'static str> {
+    noto_extra_pack()?
+        .name_by_code
+        .get(code)
+        .map(String::as_str)
+}
+
 
 /// CSS khai báo sprite một lần cho toàn app: ảnh + background-size suy từ
 /// lưới map (51 cột → 5100%). Mọi chỗ dùng sprite đọc 2 biến này.
@@ -7448,12 +7849,18 @@ pub fn emoji_lookup(map: &HashMap<String, String>, code: &str) -> Option<String>
     let trimmed = code.trim();
     let stripped = trimmed.replace('\u{fe0f}', "");
     let low = trimmed.to_ascii_lowercase();
-    let hit = map
+    let mut hit = map
         .get(code)
         .or_else(|| map.get(trimmed))
         .or_else(|| map.get(&format!("{trimmed} ")))
         .or_else(|| map.get(&stripped))
         .or_else(|| map.get(&low));
+    if hit.is_none() && !trimmed.is_ascii() {
+        let no_skin = strip_emoji_skin_tones(&stripped);
+        if no_skin != stripped && !no_skin.is_empty() {
+            hit = map.get(&no_skin);
+        }
+    }
     hit.map(|p| p.to_string()).filter(|p| !p.trim().is_empty())
 }
 
@@ -7491,6 +7898,13 @@ pub fn emoji_unicode_for_pos(pos: &str) -> Option<String> {
     let key = pos.trim();
     if key.is_empty() {
         return None;
+    }
+    if let Some((col, row)) = parse_noto_pos(key) {
+        return noto_extra_pack()?
+            .items
+            .iter()
+            .find(|it| it.col == col && it.row == row)
+            .map(|it| it.code.clone());
     }
     let pack = EMOJI_PACK.get()?;
     pack.entries
@@ -7543,35 +7957,67 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
     let Some(map) = EMOJI_MAP.get() else {
         return vec![EmojiPart::Text(text.to_string())];
     };
+    tokenize_emoji_with_map(text, map)
+}
+
+fn tokenize_emoji_with_map(text: &str, map: &HashMap<String, String>) -> Vec<EmojiPart> {
     let mut out = Vec::new();
     let mut buf = String::new();
     let mut i = 0;
     let mut prev_was_emoji = false;
     while i < text.len() {
-        let mut hit: Option<(&str, usize)> = None;
-        let max_len = 16.min(text.len() - i);
+        let mut hit: Option<(String, usize)> = None;
+        let max_len = 36.min(text.len() - i);
         for len in (1..=max_len).rev() {
             if let Some(end) = text.get(i..i + len) {
-                if text.is_char_boundary(i + len) && map.contains_key(end) {
+                if !text.is_char_boundary(i + len) {
+                    continue;
+                }
+                // Không cắt đôi cụm emoji có Variation Selector / ZWJ / Skin-tone modifier ngay phía sau.
+                if !end.is_ascii()
+                    && text[i + len..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_emoji_modifier_char)
+                {
+                    continue;
+                }
+                let resolved_pos = if let Some(p) = map.get(end) {
+                    Some(p.clone())
+                } else if !end.is_ascii()
+                    && !end.chars().next().is_some_and(char::is_whitespace)
+                    && !end.chars().next_back().is_some_and(char::is_whitespace)
+                    && end.chars().any(|c| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c))
+                {
+                    // Tra fallback bỏ modifier màu da mà KHÔNG `.trim()` để tránh nuốt khoảng trắng/xuống dòng.
+                    let stripped = end.replace('\u{fe0f}', "");
+                    let no_skin = strip_emoji_skin_tones(&stripped);
+                    if no_skin != stripped && !no_skin.is_empty() {
+                        map.get(&no_skin).cloned().filter(|p| !p.trim().is_empty())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(pos) = resolved_pos {
                     if end.is_ascii()
                         && (!is_emoji_sep_left(text, i, prev_was_emoji)
                             || !is_emoji_sep_right(text, i + len, map))
                     {
                         continue;
                     }
-                    hit = Some((end, len));
+                    hit = Some((pos, len));
                     break;
                 }
             }
         }
         match hit {
-            Some((code, len)) => {
+            Some((pos, len)) => {
                 if !buf.is_empty() {
                     out.push(EmojiPart::Text(std::mem::take(&mut buf)));
                 }
-                out.push(EmojiPart::Emoji {
-                    pos: map.get(code).cloned().unwrap_or_default(),
-                });
+                out.push(EmojiPart::Emoji { pos });
                 i += len;
                 prev_was_emoji = true;
             }
@@ -7644,11 +8090,11 @@ fn find_composer_emoji_spans_inner(
             if slice.chars().next_back().is_some_and(char::is_whitespace) {
                 continue;
             }
-            // Không cắt đôi cụm grapheme có Variation Selector / ZWJ ở ngay phía sau.
+            // Không cắt đôi cụm grapheme có Variation Selector / ZWJ / Skin-tone ở ngay phía sau.
             if text[end_idx..]
                 .chars()
                 .next()
-                .is_some_and(|c| c == '\u{fe0f}' || c == '\u{200d}')
+                .is_some_and(is_emoji_modifier_char)
             {
                 continue;
             }
@@ -8899,6 +9345,74 @@ mod tests {
         assert_eq!(emoji_group_label(854), "Biểu tượng");
         assert_eq!(emoji_group_label(1124), "Quốc gia");
         assert_eq!(emoji_group_label(1440), "Quốc gia");
+    }
+
+    #[test]
+    fn noto_extra_pack_covers_modern_unicode_and_crops_png_cells() {
+        let pack = noto_extra_pack().expect("emoji-noto-extra phải có sẵn trong ui/assets");
+        assert!(pack.items.len() >= 350);
+        for (emoji, expected_group) in [
+            ("🥹", "Cảm xúc"),
+            ("🥺", "Cảm xúc"),
+            ("🤣", "Cảm xúc"),
+            ("🫠", "Cảm xúc"),
+            ("🩷", "Cảm xúc"),
+            ("🫶", "Con người"),
+            ("♾️", "Biểu tượng"),
+            ("🏳️‍🌈", "Quốc gia"),
+        ] {
+            let item = pack
+                .items
+                .iter()
+                .find(|it| it.code == emoji)
+                .unwrap_or_else(|| panic!("thiếu emoji bổ sung {emoji}"));
+            assert_eq!(item.group, expected_group);
+            let pos = noto_pos_key(item.col, item.row);
+            let png = emoji_cell_png_for_pos(&pos).expect("cắt ô PNG Noto thành công");
+            assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+            assert_eq!(emoji_unicode_for_pos(&pos).as_deref(), Some(emoji));
+        }
+    }
+
+    #[test]
+    fn emoji_lookup_and_picker_rows_handle_skin_tones_and_groups() {
+        let mut map = HashMap::new();
+        map.insert("👍".to_string(), "84.00% 82.50%".to_string());
+        map.insert("🫶".to_string(), "noto:4,3".to_string());
+        assert_eq!(emoji_lookup(&map, "👍🏻").as_deref(), Some("84.00% 82.50%"));
+        assert_eq!(emoji_lookup(&map, "🫶🏽").as_deref(), Some("noto:4,3"));
+
+        let base_entries = vec![
+            EmojiEntry {
+                code: ":)".into(),
+                pos: "82.00% 17.50%".into(),
+                index: 1,
+            },
+            EmojiEntry {
+                code: "👍".into(),
+                pos: "84.00% 82.50%".into(),
+                index: 90,
+            },
+        ];
+        let merged = emoji_picker_rows(&base_entries);
+        assert!(merged
+            .iter()
+            .any(|(idx, c, p)| c == "🥹" && emoji_group_label(*idx) == "Cảm xúc" && p.starts_with("noto:")));
+        assert!(merged
+            .iter()
+            .any(|(idx, c, p)| c == "🫶" && emoji_group_label(*idx) == "Con người" && p.starts_with("noto:")));
+        // Các emoji bản địa Zalo như 🥰 (/-loveu) không bị chèn trùng từ bộ Noto.
+        assert!(!merged.iter().any(|(_, c, p)| c == "🥰" && p.starts_with("noto:")));
+        assert!(emoji_search_keywords("🥹").is_some_and(|k| k.contains("tears")));
+
+        // Regression: tokenize_emoji không được nuốt dấu cách hoặc xuống dòng quanh emoji có skin-tone.
+        let parts = tokenize_emoji_with_map(" 👍🏻 hello\n🫶🏽 ok", &map);
+        assert_eq!(parts.len(), 5);
+        assert!(matches!(&parts[0], EmojiPart::Text(t) if t == " "));
+        assert!(matches!(&parts[1], EmojiPart::Emoji { pos } if pos == "84.00% 82.50%"));
+        assert!(matches!(&parts[2], EmojiPart::Text(t) if t == " hello\n"));
+        assert!(matches!(&parts[3], EmojiPart::Emoji { pos } if pos == "noto:4,3"));
+        assert!(matches!(&parts[4], EmojiPart::Text(t) if t == " ok"));
     }
 
     #[test]

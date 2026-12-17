@@ -61,31 +61,44 @@ pub fn startup_grace_active() -> bool {
 
 const BUNDLED_EMOJI_MAP: &[u8] = include_bytes!("../../ui/assets/emoji-map.json");
 const BUNDLED_EMOJI_SPRITE: &[u8] = include_bytes!("../../ui/assets/emoji-sprite.png");
+const BUNDLED_EMOJI_EXTRA_MAP: &[u8] = include_bytes!("../../ui/assets/emoji-noto-extra.json");
+const BUNDLED_EMOJI_EXTRA_SPRITE: &[u8] = include_bytes!("../../ui/assets/emoji-noto-extra.webp");
 
-/// Tự động giải nén bộ tài nguyên emoji Zalo (`emoji-map.json` + `emoji-sprite.png`) vào
+/// Tự động giải nén bộ tài nguyên emoji Zalo (`emoji-map.json` + `emoji-sprite.png`) cùng bộ
+/// bổ sung Google Noto Color Emoji Unicode 9.0–15.1 (`emoji-noto-extra.json` + `.webp`) vào
 /// thư mục dữ liệu ứng dụng (`<data_dir>`) nếu chưa tồn tại.
 /// Bảo đảm 100% các bản cài đặt sạch trên Windows (Installer / Portable `.exe`), macOS `.app`
 /// và Linux (`.AppImage` / `.deb` / `.rpm`) luôn có đầy đủ Emoji Picker và font màu `sbix`
 /// mà không phụ thuộc đường dẫn `CARGO_MANIFEST_DIR` hay thư mục repo gốc.
 pub fn ensure_bundled_emoji_assets_in(dir: &std::path::Path) {
-    let map_path = dir.join("emoji-map.json");
-    let sprite_path = dir.join("emoji-sprite.png");
-    if map_path.is_file() && sprite_path.is_file() {
+    let files: [(&str, &[u8]); 4] = [
+        ("emoji-map.json", BUNDLED_EMOJI_MAP),
+        ("emoji-sprite.png", BUNDLED_EMOJI_SPRITE),
+        ("emoji-noto-extra.json", BUNDLED_EMOJI_EXTRA_MAP),
+        ("emoji-noto-extra.webp", BUNDLED_EMOJI_EXTRA_SPRITE),
+    ];
+    let is_up_to_date = |name: &str, bytes: &[u8]| -> bool {
+        dir.join(name)
+            .metadata()
+            .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+            .unwrap_or(false)
+    };
+    if files.iter().all(|(name, bytes)| is_up_to_date(name, bytes)) {
         return;
     }
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    if !map_path.is_file() {
-        let tmp = dir.join("emoji-map.json.tmp");
-        if std::fs::write(&tmp, BUNDLED_EMOJI_MAP).is_ok() {
-            let _ = std::fs::rename(&tmp, &map_path);
+    for (name, bytes) in files {
+        if is_up_to_date(name, bytes) {
+            continue;
         }
-    }
-    if !sprite_path.is_file() {
-        let tmp = dir.join("emoji-sprite.png.tmp");
-        if std::fs::write(&tmp, BUNDLED_EMOJI_SPRITE).is_ok() {
-            let _ = std::fs::rename(&tmp, &sprite_path);
+        let target = dir.join(name);
+        let tmp = dir.join(format!("{name}.tmp"));
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+            // Trên Windows `rename` thất bại nếu tệp đích đã tồn tại (file rỗng/cũ).
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::rename(&tmp, &target);
         }
     }
 }
@@ -122,16 +135,17 @@ impl SystemManager {
         tray::set_window_focused(focused);
     }
 
-    /// Lưu hình học cửa sổ GPUI (logical size & maximized state) — tự bỏ qua nếu là cửa sổ login.
-    pub fn save_window_geometry(width: f64, height: f64, maximized: bool) {
-        if width < 700.0 || height < 480.0 {
+    /// Lưu hình học cửa sổ GPUI (logical size, vị trí & maximized state) — tự bỏ qua nếu là cửa sổ login.
+    pub fn save_window_geometry((width, height, maximized, origin): WindowGeom) {
+        if width < 500.0 || height < 560.0 {
             return;
         }
         let state = window_state::WindowState {
             width: width.round().max(500.0) as u32,
             height: height.round().max(560.0) as u32,
-            x: 0,
-            y: 0,
+            x: origin.0.round() as i32,
+            y: origin.1.round() as i32,
+            has_position: true,
             scale: 1.0,
             maximized,
         };
@@ -225,6 +239,27 @@ pub fn saved_chat_window_size() -> (f64, f64, bool) {
     }
 }
 
+/// Hình học cửa sổ: (rộng, cao, đang phóng to, (x, y)), toàn bộ logical.
+pub type WindowGeom = (f64, f64, bool, (f64, f64));
+
+/// Hình học cửa sổ lúc chưa phóng to: `window_bounds()` trả về kích thước/vị trí windowed ngay cả khi
+/// đang phóng to (khác `viewport_size()` là cả màn hình), nên không ghi đè kích thước windowed.
+pub fn window_geometry(window: &gpui::Window) -> WindowGeom {
+    let b = window.window_bounds().get_bounds();
+    (
+        f32::from(b.size.width) as f64,
+        f32::from(b.size.height) as f64,
+        window.is_maximized(),
+        (f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64),
+    )
+}
+
+/// Vị trí cửa sổ chat đã lưu lần đóng trước. `None` nếu chưa lưu (state cũ không có vị trí).
+pub fn saved_chat_window_origin() -> Option<(f64, f64)> {
+    let saved = window_state::load_window_state(&window_state::shell_data_dir());
+    (saved.is_chat_layout() && saved.has_position).then(|| saved.logical_position())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IncomingMessage {
     pub thread_id: String,
@@ -283,8 +318,14 @@ mod tests {
         ensure_bundled_emoji_assets_in(&dir);
         let map = std::fs::read(dir.join("emoji-map.json")).expect("emoji-map.json");
         let sprite = std::fs::read(dir.join("emoji-sprite.png")).expect("emoji-sprite.png");
+        let extra_map =
+            std::fs::read(dir.join("emoji-noto-extra.json")).expect("emoji-noto-extra.json");
+        let extra_sprite =
+            std::fs::read(dir.join("emoji-noto-extra.webp")).expect("emoji-noto-extra.webp");
         assert!(map.len() > 10_000);
         assert!(sprite.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(extra_map.len() > 5_000);
+        assert!(extra_sprite.starts_with(b"RIFF"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
