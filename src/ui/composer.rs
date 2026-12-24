@@ -1665,9 +1665,7 @@ impl ComposerView {
                             .min_w_0()
                             .text_size(px(11.5))
                             .text_color(pal.text)
-                            .truncate()
-                            .text_ellipsis_middle()
-                            .child(item.name.clone()),
+                            .child(crate::ui::bubbles::file_name_label(&item.name.clone())),
                     )
                     .into_any_element()
             };

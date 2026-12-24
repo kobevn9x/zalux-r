@@ -295,6 +295,13 @@ pub fn media_src(kind_hint: &str, thumb: &str, url: &str, href: &str) -> MediaSr
 // Tên file khi lưu / "Xem ngoài"
 // ---------------------------------------------------------------------------
 
+pub fn split_file_name(name: &str) -> (&str, &str) {
+    match name.char_indices().rev().nth(19) {
+        Some((i, _)) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    }
+}
+
 /// Gợi ý tên file cho `save_media` (backend vẫn sanitize lại): ưu tiên title
 /// có đuôi, rồi tên trong URL, rồi `media.<ext>` theo loại.
 pub fn file_name_hint(kind_hint: &str, title: &str, url: &str) -> String {
@@ -504,6 +511,14 @@ mod tests {
         let s = media_src("video", "https://z/poster.jxl", "https://z/poster.jxl", "");
         assert!(!s.video);
         assert_eq!(s.full, "https://z/poster.jxl");
+    }
+
+    #[test]
+    fn split_file_name_keeps_20_chars_of_tail() {
+        assert_eq!(split_file_name("a.pdf"), ("a.pdf", ""));
+        let (head, tail) = split_file_name("Báo cáo tài chính quý 4 năm 2026.pdf");
+        assert_eq!(tail.chars().count(), 20);
+        assert_eq!(format!("{head}{tail}"), "Báo cáo tài chính quý 4 năm 2026.pdf");
     }
 
     #[test]
