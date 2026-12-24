@@ -4516,6 +4516,7 @@ fn render_file_bubble(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text)
                         .truncate()
+                        .text_ellipsis_middle()
                         .child(full_file_title),
                 )
                 .child(

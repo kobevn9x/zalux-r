@@ -1666,6 +1666,7 @@ impl ComposerView {
                             .text_size(px(11.5))
                             .text_color(pal.text)
                             .truncate()
+                            .text_ellipsis_middle()
                             .child(item.name.clone()),
                     )
                     .into_any_element()

@@ -5229,6 +5229,7 @@ impl SidebarView {
                                     .text_size(px(11.5))
                                     .text_color(pal.accent_fg)
                                     .truncate()
+                                    .text_ellipsis_middle()
                                     .child(item.file_title.clone()),
                             ),
                     );

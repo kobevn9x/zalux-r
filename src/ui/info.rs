@@ -987,6 +987,7 @@ impl InfoPanelView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text)
                             .truncate()
+                            .text_ellipsis_middle()
                             .child(f.title.clone()),
                     )
                     .child(meta_sub),

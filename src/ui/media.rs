@@ -305,6 +305,14 @@ pub fn file_name_hint(kind_hint: &str, title: &str, url: &str) -> String {
         }
         return format!("anh.{ext}");
     }
+    if kind_hint.contains("file") && !crate::api::is_file_placeholder(t) {
+        let url_ext = ext_of(url);
+        return if url_ext.is_empty() || std::path::Path::new(t).extension().is_some() {
+            t.to_string()
+        } else {
+            format!("{t}.{url_ext}")
+        };
+    }
     let title_ext = ext_of(t);
     let url_ext = ext_of(url);
     // Title nhìn như tên file (có đuôi) và đuôi khớp đuôi URL (hoặc URL không
@@ -508,7 +516,12 @@ mod tests {
         assert_eq!(file_name_hint("video", "", ""), "video.mp4");
         assert_eq!(file_name_hint("gif", "", ""), "anh-dong.gif");
         assert_eq!(file_name_hint("", "", ""), "anh.png");
-        assert_eq!(file_name_hint("file", "khong duoi", ""), "te-p-dinh-kem");
+        assert_eq!(file_name_hint("file", "khong duoi", ""), "khong duoi");
+        let cdn = "https://file-stal-21.dlfl.vn/gr/abc/def";
+        for name in ["[IAPUCH] a.v1.pdf", "File_Tai_lieu.vn.ct.vn.1.pdf", "Bai #1.pdf"] {
+            assert_eq!(file_name_hint("file", name, cdn), name);
+        }
+        assert_eq!(file_name_hint("file", "[Tệp]", cdn), "te-p-dinh-kem");
         assert_eq!(
             file_name_hint("image", "", "data:image/png;base64,iVBORw0KGgoAAA/b/c.d=="),
             "anh.png"
