@@ -882,6 +882,37 @@ impl AppCore {
         Ok(dest_path.to_path_buf())
     }
 
+    pub async fn check_media_available(&self, url: &str, name_hint: &str) -> Result<(), String> {
+        if decode_data_image_uri(url).is_some() {
+            return Ok(());
+        }
+        let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("chỉ lưu link https".into());
+        }
+        if !photo_host_allowed(parsed.host_str().unwrap_or("")) {
+            return Err("host media không hợp lệ".into());
+        }
+        let fk = media_file_key(url);
+        if let Some(existing) = self.db.lookup_local_file(&fk) {
+            if std::fs::metadata(&existing.local_path)
+                .map(|md| md.len() > 0)
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
+        let resp = self.open_media_get(url).await?;
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        validate_media_content_type(Path::new(name_hint), &ct)?;
+        Ok(())
+    }
+
     /// Tải nguyên vẹn media Zalo vào thư mục đích `dir` (streaming không giới hạn 32MB),
     /// hoặc giải mã trực tiếp `data:image/<mime>;base64,...` (như mã QR chuyển khoản offline).
     pub(crate) async fn save_original_to_dir(
@@ -927,19 +958,7 @@ impl AppCore {
         Ok(out)
     }
 
-    /// Stream trực tiếp từng chunk từ CDN Zalo ra file `.part` trên đĩa rồi rename atomic:
-    /// - Không nạp cả file vào RAM (hỗ trợ tệp/video nặng hàng trăm MB / GB).
-    /// - Không timeout tổng 90s; chỉ timeout 60s nếu kết nối đứng im không nhận được chunk mới.
-    async fn stream_download_to_path(&self, url: &str, dest_path: &Path) -> Result<u64, String> {
-        use tokio::io::AsyncWriteExt as _;
-
-        let parent = dest_path
-            .parent()
-            .ok_or_else(|| "đường dẫn đích không hợp lệ".to_string())?;
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-
+    async fn open_media_get(&self, url: &str) -> Result<reqwest::Response, String> {
         let cookie_hdr = self
             .session_parts()
             .ok()
@@ -959,13 +978,30 @@ impl AppCore {
         if !cookie_hdr.is_empty() {
             req = req.header("Cookie", cookie_hdr);
         }
-        let mut resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| e.to_string())?;
         if matches!(resp.status().as_u16(), 404 | 410) {
             return Err("Tệp không còn trên máy chủ Zalo (đã hết hạn hoặc bị xoá), không thể tải về".into());
         }
         if !resp.status().is_success() {
             return Err(format!("tải media: HTTP {}", resp.status()));
         }
+        Ok(resp)
+    }
+
+    /// Stream trực tiếp từng chunk từ CDN Zalo ra file `.part` trên đĩa rồi rename atomic:
+    /// - Không nạp cả file vào RAM (hỗ trợ tệp/video nặng hàng trăm MB / GB).
+    /// - Không timeout tổng 90s; chỉ timeout 60s nếu kết nối đứng im không nhận được chunk mới.
+    async fn stream_download_to_path(&self, url: &str, dest_path: &Path) -> Result<u64, String> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let parent = dest_path
+            .parent()
+            .ok_or_else(|| "đường dẫn đích không hợp lệ".to_string())?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut resp = self.open_media_get(url).await?;
         let ct = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -4316,6 +4352,55 @@ mod tests {
         // Đường dẫn quản lý nội bộ trong `local_files` PHẢI giữ nguyên, không bị ghi đè sang `external-downloads`.
         let row = core.db.lookup_local_file(&fk).expect("managed row kept");
         assert_eq!(row.local_path, managed_str);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_media_available_validates_input_and_skips_network_for_cache() {
+        use base64::Engine as _;
+        let (core, dir) = test_core("check-media");
+        core.ctx.lock().unwrap().uid = Some("u_chk".into());
+
+        let err = core
+            .check_media_available("http://f20.zdn.vn/files/a.pdf", "a.pdf")
+            .await
+            .unwrap_err();
+        assert!(err.contains("https"), "nhận: {err}");
+        let err = core
+            .check_media_available("https://evil.example.com/a.pdf", "a.pdf")
+            .await
+            .unwrap_err();
+        assert!(err.contains("host"), "nhận: {err}");
+
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nqr")
+        );
+        core.check_media_available(&data_uri, "qr.png")
+            .await
+            .expect("data uri không cần mạng");
+
+        let url = "https://f20.zdn.vn/files/het-han.pdf?key=tmp";
+        let fk = media_file_key(url);
+        let managed_dir = core.account_files_dir().join("t1").join(short_key_hash(&fk));
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_path = managed_dir.join("het-han.pdf");
+        std::fs::write(&managed_path, b"PDF-CACHED").unwrap();
+        core.db.upsert_local_file(&crate::db::LocalFileRow {
+            file_key: fk,
+            thread_id: "t1".into(),
+            msg_id: "m-han".into(),
+            kind: "file".into(),
+            file_name: "het-han.pdf".into(),
+            local_path: managed_path.to_string_lossy().into_owned(),
+            size_bytes: 10,
+            downloaded_at: 1000,
+            last_accessed_at: 1000,
+        });
+        core.check_media_available(url, "het-han.pdf")
+            .await
+            .expect("bản đã lưu trên máy không cần kiểm tra mạng");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

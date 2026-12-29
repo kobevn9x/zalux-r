@@ -4750,6 +4750,14 @@ pub async fn export_media_to_path(
     Ok(path.to_string_lossy().to_string())
 }
 
+pub async fn check_media_available(url: &str, name_hint: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Tin nhắn không có link để tải".into());
+    }
+    core().check_media_available(url, name_hint).await
+}
+
 /// Đề xuất tên tệp không trùng (`ten (1).ext`, `ten (2).ext`…) trong thư mục tải xuống mặc định.
 pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> String {
     zalo_app::media::next_available_download_path(dir, desired_name)

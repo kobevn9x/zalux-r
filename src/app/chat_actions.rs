@@ -8085,6 +8085,19 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
     let dlg_title = i18n::t(lang, "Lưu tệp về máy", "Save file as").to_string();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let probe_url = url.clone();
+        let probe_name = name_clean.clone();
+        let probe = spawn_bg(async move {
+            api::check_media_available(&probe_url, &probe_name).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = probe {
+            store.update(cx, |s, cx| {
+                s.show_toast(e, true, cx);
+            });
+            return;
+        }
         let default_dir = crate::system::window_state::effective_download_dir();
         let suggested = api::next_download_file_name(&default_dir, &name_clean);
         let picked = spawn_bg(async move {
