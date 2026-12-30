@@ -138,6 +138,24 @@ fn is_suggest_stopword(ascii_word: &str) -> bool {
     )
 }
 
+fn is_plain_text_paste_shortcut(
+    key: &str,
+    ctrl: bool,
+    platform: bool,
+    alt: bool,
+    shift: bool,
+    is_macos: bool,
+) -> bool {
+    if !key.eq_ignore_ascii_case("v") || !shift || alt {
+        return false;
+    }
+    if is_macos {
+        ctrl || platform
+    } else {
+        ctrl && !platform
+    }
+}
+
 /// Quy tắc emoji -> từ khoá tìm sticker gợi ý.
 const STICKER_EMOJI_RULES: &[(&[char], &str)] = &[
     (&['😂', '🤣', '😄', '😆', '😁', '😀', '🙂', '😊', '😜', '🤪', '😝', '😛', '😹'], "cười"),
@@ -1267,6 +1285,21 @@ impl ComposerView {
         });
     }
 
+    fn paste_plain_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).is_active_group_send_locked()
+            || self.draft_input.read(cx).is_composing()
+        {
+            return;
+        }
+        let Some(text) = crate::app::read_clipboard_plain_text(cx) else {
+            return;
+        };
+        self.draft_input.update(cx, |ed, cx| {
+            ed.replace(text, window, cx);
+            ed.focus(window, cx);
+        });
+    }
+
     fn apply_fmt_op(
         store: &Entity<AppStore>,
         input: &Entity<TextareaState>,
@@ -1501,6 +1534,22 @@ impl ComposerView {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        if is_plain_text_paste_shortcut(
+            key,
+            mods.control,
+            mods.platform,
+            mods.alt,
+            mods.shift,
+            cfg!(target_os = "macos"),
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !ev.is_held {
+                self.paste_plain_text(window, cx);
+            }
+            return;
         }
 
         if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
@@ -3834,6 +3883,17 @@ mod tests {
         assert!(should_apply_editor_decorations(false, false));
         assert!(should_apply_editor_decorations(true, true));
         assert!(should_apply_editor_decorations(true, false));
+    }
+
+    #[test]
+    fn plain_text_paste_shortcut_matches_platform_combos() {
+        assert!(is_plain_text_paste_shortcut("v", true, false, false, true, false));
+        assert!(is_plain_text_paste_shortcut("V", true, false, false, true, false));
+        assert!(!is_plain_text_paste_shortcut("v", true, false, false, false, false));
+        assert!(!is_plain_text_paste_shortcut("v", true, false, true, true, false));
+        assert!(is_plain_text_paste_shortcut("v", false, true, false, true, true));
+        assert!(is_plain_text_paste_shortcut("v", true, false, false, true, true));
+        assert!(!is_plain_text_paste_shortcut("v", false, true, false, true, false));
     }
 
 }

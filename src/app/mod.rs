@@ -629,6 +629,111 @@ pub fn read_clipboard_html() -> Option<String> {
     None
 }
 
+pub fn normalize_clipboard_plain_text(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('\r') {
+        return Some(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pick_wayland_text_mime(types: &str) -> Option<&str> {
+    const PREFERRED: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ];
+    let lines: Vec<&str> = types
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for pref in PREFERRED {
+        if let Some(found) = lines.iter().copied().find(|line| line.eq_ignore_ascii_case(pref)) {
+            return Some(found);
+        }
+    }
+    lines
+        .into_iter()
+        .find(|line| line.to_ascii_lowercase().starts_with("text/plain"))
+}
+
+pub fn read_clipboard_plain_text(cx: &mut gpui::App) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        let on_wayland = std::env::var_os("WAYLAND_DISPLAY")
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        if on_wayland {
+            if let Ok(list) = Command::new("wl-paste").args(["--list-types"]).output() {
+                if list.status.success() {
+                    let types = String::from_utf8_lossy(&list.stdout);
+                    let Some(mime) = pick_wayland_text_mime(&types) else {
+                        return None;
+                    };
+                    if let Ok(read) = Command::new("wl-paste")
+                        .args(["--no-newline", "--type", mime])
+                        .output()
+                    {
+                        if read.status.success() {
+                            let text = String::from_utf8_lossy(&read.stdout);
+                            if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                                return Some(normalized);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(text) = clipboard.get_text() {
+                if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                    return Some(normalized);
+                }
+            }
+        }
+        if on_wayland {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                return normalize_clipboard_plain_text(&text);
+            }
+        }
+        None
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let _ = cx;
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(text) = clipboard.get_text() {
+                return normalize_clipboard_plain_text(&text);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| normalize_clipboard_plain_text(&text))
+    }
+}
+
 fn parse_uri_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -904,7 +1009,7 @@ pub fn is_openable_local(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_clipboard_image_bytes;
+    use super::{normalize_clipboard_plain_text, pick_wayland_text_mime, prepare_clipboard_image_bytes};
     use gpui::ImageFormat;
 
     #[test]
@@ -943,5 +1048,37 @@ mod tests {
             .expect("valid jpeg");
         assert_eq!(ext, "png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn normalize_clipboard_plain_text_preserves_verbatim_content() {
+        assert_eq!(normalize_clipboard_plain_text("").as_deref(), None);
+        assert_eq!(normalize_clipboard_plain_text("   ").as_deref(), Some("   "));
+        assert_eq!(
+            normalize_clipboard_plain_text("a\tb\r\nc\rd").as_deref(),
+            Some("a\tb\nc\nd")
+        );
+        assert_eq!(
+            normalize_clipboard_plain_text("1\t2\r\n").as_deref(),
+            Some("1\t2\n")
+        );
+        assert_eq!(normalize_clipboard_plain_text("\r\n").as_deref(), Some("\n"));
+    }
+
+    #[test]
+    fn pick_wayland_text_mime_prefers_utf8() {
+        assert_eq!(
+            pick_wayland_text_mime("image/png\ntext/plain;charset=utf-8\nUTF8_STRING"),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(
+            pick_wayland_text_mime("UTF8_STRING\ntext/plain"),
+            Some("UTF8_STRING")
+        );
+        assert_eq!(pick_wayland_text_mime("image/png\n"), None);
+        assert_eq!(
+            pick_wayland_text_mime("text/plain;charset=iso-8859-1\ntext/plain;charset=UTF-8"),
+            Some("text/plain;charset=UTF-8")
+        );
     }
 }
